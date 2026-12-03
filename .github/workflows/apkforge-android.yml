@@ -3244,7 +3244,7 @@ jobs:
 
           # ---- Firebase resources (google_app_id) ----
           if [ -f /tmp/apkforge-gms-applied ] || [ -f /tmp/apkforge-gms-required ]; then
-            log "[firebase] aapt2 dump resources $(basename "$APK") | grep -E "google_app_id|gcm_defaultSenderId""
+            log "[firebase] check: aapt2 dump resources $(basename "$APK") | grep -E 'google_app_id|gcm_defaultSenderId'"
             GMS_RES="$("$AAPT2" dump resources "$APK" 2>/dev/null | grep -E "google_app_id|gcm_defaultSenderId" || true)"
             if [ -n "$GMS_RES" ]; then
               echo "$GMS_RES" | tee -a "$VERIFY" "$REPORT"
