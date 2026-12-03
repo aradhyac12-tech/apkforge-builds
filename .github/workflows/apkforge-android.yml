@@ -921,6 +921,9 @@ jobs:
           const IGNORE_DIRS = new Set(['node_modules', 'android', 'ios', '.git', '.github', 'dist', 'build', '.next', '.output', 'out', 'www', 'coverage', '.cache', '.turbo', '.svelte-kit']);
           const SRC_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|astro|html)$/;
           const importedSpecs = new Map();
+          // Raw first-party source text: a package referenced only through a
+          // variable/dynamic import or a string map still counts as used.
+          const srcTexts = []; let srcTextLen = 0;
           function scanSource(dir, depth) {
             if (depth > 8) return;
             let ents = [];
@@ -935,6 +938,7 @@ jobs:
               }
               if (!SRC_EXT.test(en.name)) continue;
               const txt = readText(full);
+              if (srcTextLen < 40000000) { srcTexts.push(txt); srcTextLen += txt.length; }
               const re = /(?:from|import|require)\s*\(?\s*['"]([^'"\n]+)['"]/g;
               let m;
               while ((m = re.exec(txt)) !== null) {
@@ -955,6 +959,9 @@ jobs:
           // app CALLS a plugin, but a name alone never identifies a package:
           // it is matched against the JS names declared by installed plugins.
           const runtimeNames = new Set();
+          // Minifiers rename registerPlugin(), so the plugin's quoted JS name
+          // ("PushNotifications") in the bundle is kept as evidence too.
+          const builtTexts = []; let builtTextLen = 0;
           function scanBuilt(dir, depth) {
             if (depth > 8) return;
             let ents = [];
@@ -964,6 +971,7 @@ jobs:
               if (en.isDirectory()) { scanBuilt(full, depth + 1); continue; }
               if (!/\.(js|mjs|cjs|html)$/.test(en.name)) continue;
               const txt = readText(full);
+              if (builtTextLen < 40000000) { builtTexts.push(txt); builtTextLen += txt.length; }
               const re = /registerPlugin\(\s*['"]([A-Za-z0-9_]+)['"]/g;
               let m;
               while ((m = re.exec(txt)) !== null) runtimeNames.add(m[1]);
@@ -992,8 +1000,12 @@ jobs:
             const classes = hasAndroid ? findPluginClasses(path.join(androidDir, 'src', 'main')) : [];
             const isDeclared = !!declaredDeps[name];
             const imported = importedSpecs.has(name);
-            const jsNameHit = classes.some((c) => runtimeNames.has(c.jsName));
-            const runtimeRequired = hasAndroid && (imported || jsNameHit);
+            const mentioned = !imported && srcTexts.some((t) => t.indexOf(name) >= 0);
+            const jsNameHit = classes.some((c) => runtimeNames.has(c.jsName)
+              || builtTexts.some((t) => t.indexOf('"' + c.jsName + '"') >= 0 || t.indexOf("'" + c.jsName + "'") >= 0));
+            // A native plugin the app declares as a top-level dependency is
+            // intentionally installed (push, etc.) — never reported as unused.
+            const runtimeRequired = hasAndroid && (imported || mentioned || jsNameHit || isDeclared);
             plugins.push({
               package: name,
               version: pkg.version || '',
@@ -1008,7 +1020,10 @@ jobs:
               classes: classes,
               evidence: imported
                 ? ('imported by ' + importedSpecs.get(name).join(', '))
-                : (jsNameHit ? 'plugin name registered in built web assets' : 'installed but not used by the application'),
+                : mentioned ? 'referenced by application source (dynamic/indirect import)'
+                : jsNameHit ? 'plugin name registered in built web assets'
+                : isDeclared ? 'declared as a top-level dependency in package.json'
+                : 'installed but not used by the application',
               registered: null,
             });
           }
@@ -1114,6 +1129,151 @@ jobs:
           fail() { echo "PREBUILD_VALIDATION_FAILED: $1" | tee -a "$REPORT"; echo "::error::$1"; exit 1; }
           CAP="npx cap"
 
+          cat > /tmp/apkforge-gms.cjs <<'GMSEOF'
+          // APKForge google-services handler (universal; any uploaded project).
+          //   stash  - locate the project's google-services.json BEFORE android/ is wiped
+          //   apply  - copy it to android/app/, apply the Google services Gradle plugin
+          // Never prints file contents. Refuses service-account/private-key material.
+          const fs = require('fs');
+          const path = require('path');
+          const mode = process.argv[2] || 'apply';
+          const report = process.env.REPORT || '/tmp/apkforge-gms.log';
+          const bundleId = (process.env.BUNDLE_ID || '').trim();
+          const STASH = '/tmp/apkforge-google-services.json';
+          const SRCNOTE = '/tmp/apkforge-gms-source.txt';
+          const REQ = '/tmp/apkforge-gms-required';
+          const APPLIED = '/tmp/apkforge-gms-applied';
+          const GMS_VERSION = '4.4.2';
+          const log = (m) => { console.log(m); try { fs.appendFileSync(report, m + '\n'); } catch (e) {} };
+          const fail = (m) => { log('PREBUILD_VALIDATION_FAILED: stage=FIREBASE_CONFIG ' + m); console.log('::error::' + m); process.exit(1); };
+          const read = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch (e) { return null; } };
+
+          // Does the app need Firebase? (push via FCM, or any Firebase SDK)
+          const pkg = JSON.parse(read('package.json') || '{}');
+          const deps = Object.keys(Object.assign({}, pkg.dependencies || {}, pkg.devDependencies || {}));
+          const needers = deps.filter((d) => d === '@capacitor/push-notifications' || d.indexOf('firebase') >= 0
+            || d === '@capacitor-community/fcm' || d.indexOf('onesignal') >= 0);
+          const required = needers.length > 0;
+          if (required) fs.writeFileSync(REQ, needers.join(','));
+
+          function packagesOf(json) {
+            return (Array.isArray(json.client) ? json.client : [])
+              .map((c) => c && c.client_info && c.client_info.android_client_info && c.client_info.android_client_info.package_name)
+              .filter(Boolean);
+          }
+          function validate(file, label) {
+            const raw = read(file);
+            if (raw == null) fail('detected=\'' + label + ' unreadable\'');
+            if (raw.indexOf('private_key') >= 0 || raw.indexOf('BEGIN PRIVATE KEY') >= 0 || raw.indexOf('"service_account"') >= 0)
+              fail('detected=\'' + label + ' contains service-account / private-key material\' expected=\'the public client config downloaded from Firebase console > Project settings > Your apps > Android\' remediation=\'remove the service-account file from the project; never ship it\'');
+            let json;
+            try { json = JSON.parse(raw); } catch (e) { fail('detected=\'' + label + ' is not valid JSON\''); }
+            const pkgs = packagesOf(json);
+            if (!bundleId) fail('detected=\'bundle_id input is empty\'');
+            if (pkgs.indexOf(bundleId) < 0)
+              fail('detected=\'' + label + ' package_name=[' + pkgs.join(', ') + ']\' expected=\'package_name ' + bundleId + '\' remediation=\'register the Android app ' + bundleId + ' in Firebase and download its google-services.json\'');
+            const client = json.client.find((c) => c.client_info.android_client_info && c.client_info.android_client_info.package_name === bundleId);
+            if (!client.client_info.mobilesdk_app_id) fail('detected=\'' + label + ' has no mobilesdk_app_id for ' + bundleId + '\'');
+            return json;
+          }
+
+          function locate() {
+            const fixed = ['android-config/google-services.json', 'android/app/google-services.json', 'google-services.json',
+              'android/google-services.json', 'config/google-services.json', 'firebase/google-services.json',
+              'resources/google-services.json', 'native/android/google-services.json'];
+            const found = fixed.filter((p) => fs.existsSync(p));
+            // android-config/ is the declared source of truth: never fall back past it.
+            if (found[0] === fixed[0]) return fixed[0];
+            const skip = new Set(['node_modules', '.git', 'dist', 'build', 'ios', '.next', 'out', 'www', '.gradle']);
+            (function walk(dir, depth) {
+              if (depth > 4) return;
+              let ents = [];
+              try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+              for (const en of ents) {
+                const rel = dir === '.' ? en.name : path.join(dir, en.name);
+                if (en.isDirectory()) { if (!skip.has(en.name)) walk(rel, depth + 1); }
+                else if (en.name === 'google-services.json' && found.indexOf(rel) < 0) found.push(rel);
+              }
+            })('.', 0);
+            // Prefer a candidate whose package_name matches the build's applicationId.
+            for (const f of found) {
+              try { if (packagesOf(JSON.parse(read(f))).indexOf(bundleId) >= 0) return f; } catch (e) {}
+            }
+            return found[0] || null;
+          }
+
+          function stash() {
+            const src = locate();
+            if (!src) {
+              if (required) log('[firebase] WARNING: ' + needers.join(', ') + ' declared but no google-services.json found yet (checked android-config/, project root, android/app/)');
+              else log('[firebase] SKIP no google-services.json in project and no Firebase/push dependency');
+              return;
+            }
+            validate(src, src);
+            fs.copyFileSync(src, STASH);
+            fs.writeFileSync(SRCNOTE, src);
+            log('[firebase] Found Firebase client config: ' + src + ' (package_name ' + bundleId + ' OK)');
+          }
+
+          function patchRoot() {
+            const groovy = 'android/build.gradle', kts = 'android/build.gradle.kts';
+            const file = fs.existsSync(groovy) ? groovy : (fs.existsSync(kts) ? kts : null);
+            if (!file) fail('detected=\'android/build.gradle missing\'');
+            let s = read(file);
+            const coord = 'com.google.gms:google-services:';
+            const at = s.indexOf(coord);
+            if (at >= 0) {
+              // Already declared (Capacitor template ships one): pin version, never duplicate.
+              let end = at + coord.length;
+              while (end < s.length && s[end] !== '\'' && s[end] !== '"') end++;
+              const cur = s.slice(at + coord.length, end);
+              if (cur !== GMS_VERSION) { s = s.slice(0, at + coord.length) + GMS_VERSION + s.slice(end); fs.writeFileSync(file, s); log('[firebase] google-services classpath ' + cur + ' -> ' + GMS_VERSION); }
+              else log('[firebase] google-services classpath already present (' + GMS_VERSION + ')');
+              return;
+            }
+            const line = file === kts ? '        classpath("' + coord + GMS_VERSION + '")' : '        classpath \'' + coord + GMS_VERSION + '\'';
+            const bs = s.indexOf('buildscript');
+            const dep = bs >= 0 ? s.indexOf('dependencies', bs) : -1;
+            const brace = dep >= 0 ? s.indexOf('{', dep) : -1;
+            if (brace < 0) fail('detected=\'no buildscript { dependencies { } } block in ' + file + '\' remediation=\'add ' + coord + GMS_VERSION + ' to the buildscript classpath\'');
+            s = s.slice(0, brace + 1) + '\n' + line + s.slice(brace + 1);
+            fs.writeFileSync(file, s);
+            log('[firebase] Added classpath ' + coord + GMS_VERSION + ' to ' + file);
+          }
+
+          function patchApp() {
+            const groovy = 'android/app/build.gradle', kts = 'android/app/build.gradle.kts';
+            const file = fs.existsSync(groovy) ? groovy : (fs.existsSync(kts) ? kts : null);
+            if (!file) fail('detected=\'android/app/build.gradle missing\'');
+            const s = read(file);
+            // Capacitor's template applies it conditionally when google-services.json
+            // exists; any existing reference means it is already applied — never twice.
+            if (s.indexOf('com.google.gms.google-services') >= 0) { log('[firebase] google-services plugin already applied by ' + file + ' (Capacitor conditional) — not adding again'); return; }
+            const line = file === kts ? 'apply(plugin = "com.google.gms.google-services")' : 'apply plugin: \'com.google.gms.google-services\'';
+            fs.writeFileSync(file, s.replace(/\s*$/, '') + '\n\n' + line + '\n');
+            log('[firebase] Applied ' + line + ' at the bottom of ' + file);
+          }
+
+          function apply() {
+            if (!fs.existsSync(STASH)) stash();   // project may only have gained it now
+            if (!fs.existsSync(STASH)) {
+              if (required) fail('detected=\'' + needers.join(', ') + ' declared but no google-services.json in the project\' expected=\'android-config/google-services.json (or project root / android/app/)\' remediation=\'download google-services.json for ' + bundleId + ' from the Firebase console and add it to android-config/\'');
+              return;
+            }
+            validate(STASH, read(SRCNOTE) || 'google-services.json');
+            if (!fs.existsSync('android/app')) fail('detected=\'android/app missing — run after cap add/sync\'');
+            fs.copyFileSync(STASH, 'android/app/google-services.json');
+            log('[firebase] Copied ' + (read(SRCNOTE) || 'google-services.json') + ' -> android/app/google-services.json');
+            patchRoot();
+            patchApp();
+            fs.writeFileSync(APPLIED, bundleId);
+          }
+
+          if (mode === 'stash') stash(); else apply();
+          GMSEOF
+          # Stash google-services.json BEFORE any rm -rf android can delete it.
+          node /tmp/apkforge-gms.cjs stash
+
           if [ -d android ] && { [ ! -f android/gradlew ] || [ ! -f android/app/src/main/AndroidManifest.xml ] || [ ! -f android/capacitor.settings.gradle ]; }; then
             log "[native] Existing android/ project is incomplete — regenerating (auto-repair)"
             rm -rf android
@@ -1181,6 +1341,8 @@ jobs:
             fi
           fi
           log "[sync] cap sync android completed"
+          # Firebase client config: copied every build (cap add wipes android/).
+          node /tmp/apkforge-gms.cjs apply
 
           PLUGINS_JSON="android/app/src/main/assets/capacitor.plugins.json"
           CORE_MAJ="$(node -e "try{console.log(require('@capacitor/core/package.json').version.split('.')[0])}catch(e){console.log('')}" 2>/dev/null)"
@@ -2062,31 +2224,6 @@ jobs:
             appGradle = appGradle.replace(/applicationId\s+["'][^"']+["']/, 'applicationId "' + bundleId + '"');
             appGradle = appGradle.replace(/namespace\s+["'][^"']+["']/, 'namespace "' + bundleId + '"');
             if (appGradle !== before) changed = true;
-            if (/google-services\.json/.test('') === false && deps.some((d) => /firebase|@capacitor-firebase|@react-native-firebase/.test(d))) {
-              const gs = ['android/app/google-services.json', 'google-services.json', 'android/google-services.json']
-                .find((p) => fs.existsSync(p));
-              if (!gs) {
-                problems.push('Firebase dependencies detected but google-services.json is missing. Add it to android/app/ (or the project root) in the uploaded zip.');
-              } else {
-                if (gs !== 'android/app/google-services.json') {
-                  fs.copyFileSync(gs, 'android/app/google-services.json');
-                  fixes.push('Copied ' + gs + ' to android/app/google-services.json');
-                }
-                if (!/com\.google\.gms\.google-services/.test(appGradle)) {
-                  appGradle += '\napply plugin: "com.google.gms.google-services"\n';
-                  changed = true;
-                  fixes.push('Applied the google-services Gradle plugin');
-                }
-                const rootGradle = readSafe('android/build.gradle');
-                if (rootGradle && !/com\.google\.gms:google-services/.test(rootGradle)) {
-                  const patched = rootGradle.replace(/(dependencies\s*\{)/, '$1\n        classpath "com.google.gms:google-services:4.4.2"');
-                  if (patched !== rootGradle) {
-                    fs.writeFileSync('android/build.gradle', patched);
-                    fixes.push('Added the google-services classpath to android/build.gradle');
-                  }
-                }
-              }
-            }
             // minSdk floor required by common plugins
             const needs24 = deps.some((d) => /push-notifications|local-notifications|barcode|biometric|camera|filesystem|background/.test(d));
             const minMatch = appGradle.match(/minSdkVersion\s+([A-Za-z0-9_.]+)/);
@@ -3006,6 +3143,7 @@ jobs:
             rm -rf android
             npx cap add android >> "$REPORT" 2>&1 || true
             npx cap sync android >> "$REPORT" 2>&1 || true
+            node /tmp/apkforge-gms.cjs apply
             cd android
           fi
           [ -f ./gradlew ] || { echo "PREBUILD_VALIDATION_FAILED: DEPENDENCY_VALIDATION_FAILED: android/gradlew is missing and could not be regenerated." | tee -a "$REPORT"; exit 1; }
@@ -3103,6 +3241,21 @@ jobs:
 
           BT_DIR="$(ls -d ${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
           AAPT2="$BT_DIR/aapt2"; APKSIGNER="$BT_DIR/apksigner"
+
+          # ---- Firebase resources (google_app_id) ----
+          if [ -f /tmp/apkforge-gms-applied ] || [ -f /tmp/apkforge-gms-required ]; then
+            log "[firebase] aapt2 dump resources $(basename "$APK") | grep -E "google_app_id|gcm_defaultSenderId""
+            GMS_RES="$("$AAPT2" dump resources "$APK" 2>/dev/null | grep -E "google_app_id|gcm_defaultSenderId" || true)"
+            if [ -n "$GMS_RES" ]; then
+              echo "$GMS_RES" | tee -a "$VERIFY" "$REPORT"
+              log "[firebase] PASS google_app_id present in APK"
+            else
+              echo "(no matches)" | tee -a "$VERIFY" "$REPORT"
+              fail "google_app_id not found in the APK — google-services.json was not processed, so Firebase/push would crash at runtime."
+            fi
+          else
+            log "[firebase] SKIP no Firebase/push dependency and no google-services.json"
+          fi
           cat > /tmp/apkforge-manifest-structural-check.cjs <<'CHECKEOF'
           // Structural AndroidManifest intent-filter verifier.
           //
@@ -3601,6 +3754,7 @@ jobs:
             project/app-plugin-trace.txt
             project/native-manifest.json
           if-no-files-found: error
+          retention-days: 30
       - name: Upload AAB
         if: success() || failure()
         uses: actions/upload-artifact@v4
@@ -3608,6 +3762,7 @@ jobs:
           name: aab-${{ github.event.inputs.build_id }}
           path: project/android/app/build/outputs/bundle/release/*.aab
           if-no-files-found: ignore
+          retention-days: 30
       - name: Upload diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -3624,6 +3779,7 @@ jobs:
             project/app-plugin-trace.txt
             project/native-manifest.json
           if-no-files-found: ignore
+          retention-days: 30
 
       - name: Finalize APKForge build
         if: always()
