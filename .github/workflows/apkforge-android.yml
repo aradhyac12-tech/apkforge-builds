@@ -17,6 +17,7 @@ on:
       package_manager: { description: "Package manager decided by APKForge preflight (npm|pnpm|yarn|bun)", required: false, default: "" }
       install_command: { description: "Install command decided by APKForge preflight", required: false, default: "" }
       build_command: { description: "Web build command decided by APKForge preflight", required: false, default: "" }
+      signing_slot: { description: "APKForge keystore slot: picks this build's own signing secrets", required: false, default: "" }
 
 jobs:
   build:
@@ -2221,8 +2222,11 @@ jobs:
           else {
             let changed = false;
             const before = appGradle;
-            appGradle = appGradle.replace(/applicationId\s+["'][^"']+["']/, 'applicationId "' + bundleId + '"');
-            appGradle = appGradle.replace(/namespace\s+["'][^"']+["']/, 'namespace "' + bundleId + '"');
+            // Only the install identity (applicationId) follows the bundle id.
+            // The namespace is the package of the generated R and BuildConfig
+            // classes: changing it breaks every class that uses R without a
+            // full import ("Unresolved reference: R"), so it is left as is.
+            appGradle = appGradle.replace(/applicationId(\s*=?\s*)["'][^"']+["']/, 'applicationId$1"' + bundleId + '"');
             if (appGradle !== before) changed = true;
             // minSdk floor required by common plugins
             const needs24 = deps.some((d) => /push-notifications|local-notifications|barcode|biometric|camera|filesystem|background/.test(d));
@@ -2233,7 +2237,7 @@ jobs:
               fixes.push('Raised minSdkVersion to 23 for the installed plugins');
             }
             if (changed) fs.writeFileSync(appGradlePath, appGradle);
-            log('[gradle] applicationId/namespace set to ' + bundleId);
+            log('[gradle] applicationId set to ' + bundleId + ' (namespace left unchanged)');
           }
 
           // ---- Deep link schemes ----
@@ -2907,12 +2911,12 @@ jobs:
         run: |
           set -e
           mkdir -p project/android/app
-          echo "${{ secrets.APKFORGE_KEYSTORE_B64 }}" | base64 -d > project/android/app/release.keystore
+          echo "${{ secrets[format('APKFORGE_KS_{0}_B64', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEYSTORE_B64 }}" | base64 -d > project/android/app/release.keystore
       - name: Validate Android signing
         env:
-          KEYSTORE_PASSWORD: ${{ secrets.APKFORGE_KEYSTORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.APKFORGE_KEY_PASSWORD }}
-          CONFIGURED_ALIAS: ${{ secrets.APKFORGE_KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets[format('APKFORGE_KS_{0}_STOREPASS', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets[format('APKFORGE_KS_{0}_KEYPASS', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEY_PASSWORD }}
+          CONFIGURED_ALIAS: ${{ secrets[format('APKFORGE_KS_{0}_ALIAS', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEY_ALIAS }}
         run: |
           set -euo pipefail
           KS="project/android/app/release.keystore"
@@ -3132,8 +3136,8 @@ jobs:
         working-directory: project/android
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC"
-          APKFORGE_KS_PASSWORD: ${{ secrets.APKFORGE_KEYSTORE_PASSWORD }}
-          APKFORGE_KEY_PASSWORD: ${{ secrets.APKFORGE_KEY_PASSWORD }}
+          APKFORGE_KS_PASSWORD: ${{ secrets[format('APKFORGE_KS_{0}_STOREPASS', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEYSTORE_PASSWORD }}
+          APKFORGE_KEY_PASSWORD: ${{ secrets[format('APKFORGE_KS_{0}_KEYPASS', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEY_PASSWORD }}
         run: |
           set -e
           # Gradle wrapper preflight (toolchain verification, part 2) — repair first.
@@ -3169,8 +3173,8 @@ jobs:
           # the real signing mechanism. The -Pandroid.injected.signing.* flags
           # are kept as a harmless redundant fallback only; they are not relied
           # upon.
-          KS_PASS="${{ secrets.APKFORGE_KEYSTORE_PASSWORD }}"
-          KEY_PASS="${{ secrets.APKFORGE_KEY_PASSWORD }}"
+          KS_PASS="${{ secrets[format('APKFORGE_KS_{0}_STOREPASS', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEYSTORE_PASSWORD }}"
+          KEY_PASS="${{ secrets[format('APKFORGE_KS_{0}_KEYPASS', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEY_PASSWORD }}"
           KS_FILE="$APKFORGE_KS_FILE"
           gradle_release() {
             ./gradlew --parallel --build-cache --console=plain "$@" \
