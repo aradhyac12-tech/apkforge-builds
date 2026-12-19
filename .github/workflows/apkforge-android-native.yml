@@ -1,0 +1,242 @@
+name: APKForge Android Native
+run-name: "APKForge Android Native · ${{ inputs.build_id }}"
+on:
+  workflow_dispatch:
+    inputs:
+      build_id: { description: "APKForge build id", required: true }
+      source_url: { description: "Signed URL to source zip", required: true }
+      android_path: { description: "Folder of the Gradle project inside the zip", required: false, default: "." }
+      bundle_id: { description: "Optional applicationId override (empty keeps the project's)", required: false, default: "" }
+      java_version: { description: "JDK major version", required: false, default: "17" }
+      finalize_endpoint: { description: "APKForge backend finalization endpoint", required: false, default: "" }
+      diagnostic_token: { description: "APKForge per-build token", required: false, default: "" }
+      signing_slot: { description: "APKForge keystore slot: picks this build's own signing secrets", required: false, default: "" }
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      BUILD_ID: ${{ github.event.inputs.build_id }}
+      SOURCE_URL: ${{ github.event.inputs.source_url }}
+      ANDROID_PATH: ${{ github.event.inputs.android_path }}
+      BUNDLE_ID: ${{ github.event.inputs.bundle_id }}
+      FINALIZE_ENDPOINT: ${{ github.event.inputs.finalize_endpoint }}
+      DIAGNOSTIC_TOKEN: ${{ github.event.inputs.diagnostic_token }}
+      REPORT: ${{ github.workspace }}/out/android-build-report.txt
+    steps:
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: "${{ github.event.inputs.java_version }}" }
+      - name: Setup Gradle (dependency and build cache)
+        uses: gradle/actions/setup-gradle@v4
+        with: { cache-cleanup: on-success, add-job-summary: never }
+
+      - name: Fetch source
+        run: |
+          set -euo pipefail
+          mkdir -p out project
+          curl -sSL --fail -o source.zip "$SOURCE_URL"
+          unzip -q source.zip -d project
+          find project -type l -print -delete | sed 's/^/[security] removed unexpected symlink: /'
+          case "$ANDROID_PATH" in
+            /*|*..*) echo "Invalid Android project folder: $ANDROID_PATH" | tee -a "$REPORT"; exit 1 ;;
+          esac
+          ROOT="project/${ANDROID_PATH:-.}"
+          if [ ! -f "$ROOT/settings.gradle" ] && [ ! -f "$ROOT/settings.gradle.kts" ]; then
+            echo "No settings.gradle or settings.gradle.kts in '${ANDROID_PATH:-.}', so there is no Gradle project to build there." | tee -a "$REPORT"
+            exit 1
+          fi
+          echo "GRADLE_ROOT=$GITHUB_WORKSPACE/$ROOT" >> "$GITHUB_ENV"
+          echo "[source] Gradle project: ${ANDROID_PATH:-.}" | tee -a "$REPORT"
+
+      - name: Find the app module
+        run: |
+          set -euo pipefail
+          cd "$GRADLE_ROOT"
+          MODULE=""
+          for f in app/build.gradle.kts app/build.gradle; do
+            if [ -f "$f" ] && grep -Eq 'com\.android\.application|android\.application' "$f"; then MODULE="app"; break; fi
+          done
+          if [ -z "$MODULE" ]; then
+            F="$(grep -rlE --include=build.gradle --include=build.gradle.kts 'com\.android\.application|android\.application' . 2>/dev/null | grep -v '/build/' | head -n 1 || true)"
+            [ -n "$F" ] && MODULE="$(dirname "$F" | sed 's#^\./##')"
+          fi
+          if [ -z "$MODULE" ] || [ "$MODULE" = "." ]; then
+            echo "No Android application module (plugin com.android.application) was found in this Gradle project." | tee -a "$REPORT"
+            exit 1
+          fi
+          echo "APP_MODULE=$MODULE" >> "$GITHUB_ENV"
+          echo "GRADLE_TASK_PREFIX=:$(echo "$MODULE" | tr '/' ':')" >> "$GITHUB_ENV"
+          echo "[gradle] app module: $MODULE" | tee -a "$REPORT"
+          if [ -n "$BUNDLE_ID" ]; then
+            for f in "$MODULE/build.gradle.kts" "$MODULE/build.gradle"; do
+              [ -f "$f" ] || continue
+              # Only the install identity changes; the namespace (package of R
+              # and BuildConfig) is never touched.
+              sed -E -i "s/(applicationId[[:space:]]*=?[[:space:]]*)[\"'][^\"']+[\"']/\\1\"$BUNDLE_ID\"/" "$f"
+              echo "[gradle] applicationId set to $BUNDLE_ID in $f" | tee -a "$REPORT"
+            done
+          fi
+
+      - name: Prepare signing
+        env:
+          KS_B64: ${{ secrets[format('APKFORGE_KS_{0}_B64', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets[format('APKFORGE_KS_{0}_STOREPASS', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets[format('APKFORGE_KS_{0}_ALIAS', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KS_B64:-}" ] || [ -z "${KS_PASS:-}" ]; then
+            echo "SIGNING_CONFIG_FAILED: no keystore was provided for this build." | tee -a "$REPORT"
+            exit 1
+          fi
+          KS="$RUNNER_TEMP/apkforge-release.keystore"
+          echo "$KS_B64" | base64 -d > "$KS"
+          if ! keytool -list -keystore "$KS" -storepass "$KS_PASS" > /tmp/ks-list.txt 2>&1; then
+            echo "SIGNING_CONFIG_FAILED: the keystore could not be opened with its password." | tee -a "$REPORT"
+            exit 1
+          fi
+          ALIAS="${KS_ALIAS:-}"
+          if [ -z "$ALIAS" ] || ! keytool -list -keystore "$KS" -storepass "$KS_PASS" -alias "$ALIAS" > /dev/null 2>&1; then
+            FOUND="$(grep -E ', (PrivateKeyEntry|SecretKeyEntry),' /tmp/ks-list.txt | head -n 1 | cut -d, -f1)"
+            [ -n "$FOUND" ] || { echo "SIGNING_CONFIG_FAILED: the keystore has no private key entry." | tee -a "$REPORT"; exit 1; }
+            echo "[signing] alias '${ALIAS:-<none>}' not found, using '$FOUND'" | tee -a "$REPORT"
+            ALIAS="$FOUND"
+          fi
+          echo "APKFORGE_KS_FILE=$KS" >> "$GITHUB_ENV"
+          echo "APKFORGE_KS_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+
+      - name: Build release APK and AAB
+        env:
+          KS_PASS: ${{ secrets[format('APKFORGE_KS_{0}_STOREPASS', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets[format('APKFORGE_KS_{0}_KEYPASS', github.event.inputs.signing_slot)] || secrets.APKFORGE_KEY_PASSWORD }}
+        run: |
+          set -uo pipefail
+          cd "$GRADLE_ROOT"
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew
+            GRADLE=./gradlew
+          else
+            echo "[gradle] no Gradle wrapper in the project, using the runner's Gradle" | tee -a "$REPORT"
+            GRADLE=gradle
+          fi
+          KP="${KEY_PASS:-$KS_PASS}"
+          # Same properties Android Studio passes for "Generate Signed APK".
+          # GitHub masks the secret values in the log.
+          "$GRADLE" --no-daemon --stacktrace --continue \
+            "$GRADLE_TASK_PREFIX:assembleRelease" "$GRADLE_TASK_PREFIX:bundleRelease" \
+            "-Pandroid.injected.signing.store.file=$APKFORGE_KS_FILE" \
+            "-Pandroid.injected.signing.store.password=$KS_PASS" \
+            "-Pandroid.injected.signing.key.alias=$APKFORGE_KS_ALIAS" \
+            "-Pandroid.injected.signing.key.password=$KP" 2>&1 | tee /tmp/apkforge-gradle.log
+          RC=${PIPESTATUS[0]}
+          tail -n 60 /tmp/apkforge-gradle.log >> "$REPORT"
+          APK="$(find "$APP_MODULE/build/outputs/apk" -path '*release*' -name '*.apk' ! -name '*unsigned*' 2>/dev/null | sort | head -n 1)"
+          if [ -z "$APK" ]; then
+            echo "APK_BUILD_FAILED: Gradle exited with $RC and produced no signed release APK." | tee -a "$REPORT"
+            exit 1
+          fi
+          cp "$APK" "$GITHUB_WORKSPACE/out/app-release.apk"
+          AAB="$(find "$APP_MODULE/build/outputs/bundle" -path '*elease*' -name '*.aab' 2>/dev/null | sort | head -n 1)"
+          if [ -n "$AAB" ]; then
+            cp "$AAB" "$GITHUB_WORKSPACE/out/app-release.aab"
+          else
+            echo "AAB_STATUS: bundleRelease did not produce an .aab; the APK is unaffected." | tee "$GITHUB_WORKSPACE/out/android-aab-status.txt"
+          fi
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$BT" ] && [ -x "$BT/apksigner" ]; then
+            "$BT/apksigner" verify --print-certs "$GITHUB_WORKSPACE/out/app-release.apk" | grep -E 'Signer #1 certificate (DN|SHA-256)' | tee -a "$REPORT" || true
+          fi
+          rm -f "$APKFORGE_KS_FILE"
+
+      - name: Publish artifacts to APKForge (instant finalize)
+        if: success()
+        working-directory: out
+        run: |
+          set +e
+          if [ -z "$FINALIZE_ENDPOINT" ] || [ -z "$DIAGNOSTIC_TOKEN" ]; then
+            echo "APKForge publish skipped: no endpoint/token"
+            exit 0
+          fi
+          WANT="apk"
+          [ -f app-release.aab ] && WANT="apk,aab"
+          python3 - "$WANT" > /tmp/apkforge-sign-req.json <<'PYEOF'
+          import json, os, sys
+          print(json.dumps({
+            "action": "sign",
+            "buildId": os.environ.get("BUILD_ID", ""),
+            "token": os.environ.get("DIAGNOSTIC_TOKEN", ""),
+            "files": sys.argv[1].split(","),
+          }))
+          PYEOF
+          curl -fsS --retry 3 --retry-delay 1 -X POST "$FINALIZE_ENDPOINT" -H 'content-type: application/json' --data-binary @/tmp/apkforge-sign-req.json -o /tmp/apkforge-sign.json || { echo "APKForge publish: could not get upload URLs; server will pull from GitHub instead"; exit 0; }
+          APK_URL="$(python3 -c 'import json;print(json.load(open("/tmp/apkforge-sign.json")).get("uploads",{}).get("apk",""))')"
+          AAB_URL="$(python3 -c 'import json;print(json.load(open("/tmp/apkforge-sign.json")).get("uploads",{}).get("aab",""))')"
+          [ -n "$APK_URL" ] || { echo "APKForge publish: no APK upload URL returned"; exit 0; }
+          curl -fsS --retry 3 --retry-delay 1 -X PUT "$APK_URL" -H "content-type: application/vnd.android.package-archive" --data-binary @app-release.apk -o /dev/null || { echo "APKForge publish: APK upload failed; server will pull from GitHub instead"; exit 0; }
+          AAB_RC=1
+          if [ -f app-release.aab ] && [ -n "$AAB_URL" ]; then
+            curl -fsS --retry 3 --retry-delay 1 -X PUT "$AAB_URL" -H "content-type: application/octet-stream" --data-binary @app-release.aab -o /dev/null
+            AAB_RC=$?
+          fi
+          python3 - "$AAB_RC" > /tmp/apkforge-fast.json <<'PYEOF'
+          import json, os, sys
+          note = ""
+          if sys.argv[1] != "0":
+            try:
+              note = open("android-aab-status.txt").read()[-500:]
+            except Exception:
+              note = ""
+          print(json.dumps({
+            "action": "finalize",
+            "buildId": os.environ.get("BUILD_ID", ""),
+            "token": os.environ.get("DIAGNOSTIC_TOKEN", ""),
+            "runId": os.environ.get("GITHUB_RUN_ID", ""),
+            "jobStatus": "success",
+            "aabNote": note,
+          }))
+          PYEOF
+          curl -fsS --retry 3 --retry-delay 1 -X POST "$FINALIZE_ENDPOINT" -H 'content-type: application/json' --data-binary @/tmp/apkforge-fast.json || echo "APKForge publish: finalize call failed; fallback finalize will run"
+          exit 0
+
+      - name: Upload APK
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.build_id }}
+          path: |
+            out/app-release.apk
+            out/android-build-report.txt
+            out/android-aab-status.txt
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Upload AAB
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aab-${{ github.event.inputs.build_id }}
+          path: out/app-release.aab
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Finalize APKForge build
+        if: always()
+        run: |
+          set +e
+          if [ -z "${FINALIZE_ENDPOINT:-}" ] || [ -z "${DIAGNOSTIC_TOKEN:-}" ]; then
+            echo "APKForge finalize skipped: no endpoint/token"
+            exit 0
+          fi
+          python3 - <<'PYEOF' > /tmp/apkforge-finalize.json
+          import json, os
+          print(json.dumps({
+            "buildId": os.environ.get("BUILD_ID", ""),
+            "token": os.environ.get("DIAGNOSTIC_TOKEN", ""),
+            "runId": os.environ.get("GITHUB_RUN_ID", ""),
+            "jobStatus": "${{ job.status }}",
+          }))
+          PYEOF
+          curl -fsS -X POST "$FINALIZE_ENDPOINT" -H 'content-type: application/json' --data-binary @/tmp/apkforge-finalize.json || true
