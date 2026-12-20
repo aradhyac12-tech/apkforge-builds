@@ -63,7 +63,34 @@ jobs:
           org.gradle.caching=true
           org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8
           kotlin.compiler.execution.strategy=in-process
+          systemProp.org.gradle.internal.repository.max.tentatives=8
+          systemProp.org.gradle.internal.repository.initial.backoff=2000
+          systemProp.org.gradle.internal.http.connectionTimeout=60000
+          systemProp.org.gradle.internal.http.socketTimeout=60000
           GPROPS
+          # Maven Central answers "429 Too Many Requests" to busy shared CI
+          # IPs. Send its downloads to Google's official Maven Central mirror
+          # instead (same artifacts), and retry each download with backoff
+          # (settings above). Repositories other than Maven Central are untouched.
+          cat > ~/.gradle/init.d/apkforge-maven-mirror.gradle <<'GINIT'
+          def apkforgeMirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def apkforgeRedirect = { handler ->
+            handler.withType(MavenArtifactRepository).configureEach { repo ->
+              def u = repo.url?.toString() ?: ''
+              if (u.contains('repo.maven.apache.org') || u.contains('repo1.maven.org')) {
+                repo.url = apkforgeMirror
+              }
+            }
+          }
+          beforeSettings { settings ->
+            try { apkforgeRedirect(settings.pluginManagement.repositories) } catch (ignored) {}
+            try { apkforgeRedirect(settings.dependencyResolutionManagement.repositories) } catch (ignored) {}
+          }
+          allprojects { p ->
+            try { apkforgeRedirect(p.buildscript.repositories) } catch (ignored) {}
+            try { apkforgeRedirect(p.repositories) } catch (ignored) {}
+          }
+          GINIT
       - name: Fetch source
         run: |
           set -e
