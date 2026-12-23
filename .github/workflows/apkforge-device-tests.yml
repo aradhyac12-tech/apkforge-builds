@@ -1,0 +1,267 @@
+name: APKForge Device Tests
+run-name: "APKForge Device - ${{ inputs.run_id }}"
+on:
+  workflow_dispatch:
+    inputs:
+      run_id: { description: "APKForge test run id", required: true }
+      apk_url: { description: "Signed URL of the APK", required: true }
+      app_id: { description: "Android application id", required: true }
+      case_keys: { description: "JSON list of cases", required: true }
+      screenshot_urls: { description: "JSON map of signed upload URLs", required: false, default: "{}" }
+      limits: { description: "JSON limits from the test profile", required: false, default: "{}" }
+      callback_url: { description: "Result callback endpoint", required: true }
+      run_token: { description: "Per-run callback token", required: true }
+
+jobs:
+  device:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      APP_ID: ${{ inputs.app_id }}
+      CASE_KEYS: ${{ inputs.case_keys }}
+      LIMITS: ${{ inputs.limits }}
+      CALLBACK_URL: ${{ inputs.callback_url }}
+      APK_PATH: /tmp/app.apk
+    steps:
+      - name: Hide private links from this log
+        shell: bash
+        run: |
+          for k in source_url apk_url logo_url screenshot_urls run_token diagnostic_token commands_b64; do
+            jq -r --arg k "$k" '.inputs[$k] // empty | (fromjson? // .) | if type == "object" then .[] else . end | tostring | select(. != "") | "::add-mask::" + .' "$GITHUB_EVENT_PATH"
+          done
+          echo "APK_URL=$(jq -r '.inputs.apk_url // empty' "$GITHUB_EVENT_PATH")" >> "$GITHUB_ENV"
+          echo "SCREENSHOT_URLS=$(jq -r '.inputs.screenshot_urls // empty' "$GITHUB_EVENT_PATH")" >> "$GITHUB_ENV"
+          echo "RUN_TOKEN=$(jq -r '.inputs.run_token // empty' "$GITHUB_EVENT_PATH")" >> "$GITHUB_ENV"
+
+      - name: Prepare tests
+        run: |
+          cat > /tmp/device.py <<'PY'
+
+          import json, os, re, statistics, struct, subprocess, sys, time, urllib.request
+
+          ADB = os.environ.get("ADB", "adb")
+          PKG = os.environ.get("APP_ID", "")
+          APK = os.environ.get("APK_PATH", "app.apk")
+          WAIT = float(os.environ.get("SETTLE_SECONDS", "6"))
+          KEYS = json.loads(os.environ.get("CASE_KEYS", "[]"))
+          SHOTS = json.loads(os.environ.get("SCREENSHOT_URLS", "{}"))
+          LIMITS = json.loads(os.environ.get("LIMITS", "{}"))
+          passed, reported, device = {}, [], {}
+
+          def post(payload, tries=3):
+              body = {"runId": os.environ["RUN_ID"], "token": os.environ["RUN_TOKEN"], "lane": "device", "complete": False,
+                      "results": [], "githubRunId": os.environ.get("GITHUB_RUN_ID")}
+              body.update(payload)
+              req = urllib.request.Request(os.environ["CALLBACK_URL"], data=json.dumps(body).encode(), headers={"content-type": "application/json"}, method="POST")
+              for i in range(tries):
+                  try:
+                      urllib.request.urlopen(req, timeout=30).read(); return True
+                  except Exception as e:
+                      print("callback failed:", e)
+                      if getattr(e, "code", 0) == 409: raise SystemExit("The run was cancelled.")
+                      if i < tries - 1: time.sleep(3)
+              return False
+
+          def adb(*a, timeout=60, binary=False):
+              try:
+                  p = subprocess.run([ADB, *a], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+                  return p.stdout if binary else p.stdout.decode("utf-8", "replace")
+              except subprocess.TimeoutExpired as e:
+                  return (e.stdout or b"") if binary else "Timed out after %ss" % timeout
+          def sh(cmd, timeout=60): return adb("shell", cmd, timeout=timeout)
+          def pid(): return sh("pidof " + PKG).strip().split(" ")[0]
+
+          class Result(Exception):
+              def __init__(self, status, summary, log="", shot=None):
+                  self.status, self.summary, self.log, self.shot = status, summary, log, shot
+          def ok(s, log="", shot=None): raise Result("PASSED", s, log, shot)
+          def bad(s, log="", shot=None): raise Result("FAILED", s, log, shot)
+          def skip(s): raise Result("SKIPPED", s)
+
+          def clear_log(): adb("logcat", "-b", "all", "-c")
+          def crash():
+              """The crash report of this app, if it crashed or froze since clear_log()."""
+              log = adb("logcat", "-b", "crash,main,system", "-d", "-v", "brief", timeout=60)
+              lines = log.splitlines()
+              for i, l in enumerate(lines):
+                  java = "FATAL EXCEPTION" in l and any(("Process: " + PKG) in x for x in lines[i:i + 4])
+                  native = "Fatal signal" in l and PKG[:15] in "\n".join(lines[max(0, i - 3):i + 12])
+                  anr = ("ANR in " + PKG) in l
+                  if java or native or anr:
+                      return "\n".join(lines[i:i + 30])[:5000]
+              return ""
+          def crash_line(c):
+              for l in c.splitlines():
+                  m = re.search(r"([\w.$]+(?:Exception|Error)\b.*)", l)
+                  if m and "FATAL EXCEPTION" not in l: return m.group(1)[:200]
+              return "not responding" if "ANR in" in c else c.splitlines()[0][:200]
+          def shot(name):
+              png = adb("exec-out", "screencap", "-p", binary=True, timeout=30)
+              if not png.startswith(b"\x89PNG") or name not in SHOTS: return None
+              try:
+                  req = urllib.request.Request(SHOTS[name], data=png, method="PUT", headers={"content-type": "image/png"})
+                  urllib.request.urlopen(req, timeout=60).read(); return name
+              except Exception as e:
+                  print("screenshot upload failed:", e); return None
+          def activity():
+              out = sh("cmd package resolve-activity --brief -c android.intent.category.LAUNCHER " + PKG).strip().splitlines()
+              return out[-1].strip() if out and "/" in out[-1] else ""
+          def start(): return sh("am start -W -n " + activity(), timeout=90)
+          def stop(): sh("am force-stop " + PKG)
+          def alive(what, name=None):
+              """Passes on when the app is still running; otherwise fails with the crash."""
+              c = crash(); s = shot(name) if name else None
+              if c: bad("The app crashed %s: %s" % (what, crash_line(c)), c, s)
+              if not pid(): bad("The app was closed %s, without a crash report." % what, adb("logcat", "-d", "-t", "60"), s)
+              return s
+
+          def t_available():
+              p = lambda k: sh("getprop " + k).strip()
+              device.update(model=p("ro.product.model"), android=p("ro.build.version.release"), api=p("ro.build.version.sdk"), abis=p("ro.product.cpu.abilist"))
+              if not device["api"]: bad("The emulator did not answer.")
+              ok("Android %s (API %s) emulator is running." % (device["android"], device["api"]), json.dumps(device))
+          def t_install():
+              out = adb("install", "-r", APK, timeout=300)
+              if "Success" in out: ok("Installed on Android %s." % device.get("android", "?"), out)
+              if "NO_MATCHING_ABIS" in out: skip("This APK only has code for phone processors the emulator can't run (%s)." % device.get("abis", "x86_64"))
+              m = re.search(r"INSTALL_\w+(?:: [^\]\n]*)?", out)
+              bad("Android refused to install it: " + (m.group(0)[:200] if m else out.strip()[-200:]), out)
+          def t_launch():
+              if not activity(): bad("The app has no screen to open (no launcher activity).")
+              clear_log(); out = start(); time.sleep(WAIT)
+              s = alive("while opening", "first-launch")
+              ok("Opens and keeps running.", out, s)
+          def t_screen():
+              # Raw pixels: 12 or 16 byte header (width, height, format), then RGBA.
+              raw = adb("exec-out", "screencap", binary=True, timeout=30)
+              if len(raw) < 16: bad("Could not read the screen.")
+              w, h = struct.unpack("<II", raw[:8]); off = len(raw) - w * h * 4
+              if off not in (12, 16): skip("The emulator's screen format can't be read.")
+              seen, total = {}, 0
+              # Skip the status and navigation bars: they are never blank.
+              for y in range(int(h * .08), int(h * .92), 16):
+                  for x in range(0, w, 16):
+                      i = off + (y * w + x) * 4; c = raw[i:i + 3]; seen[c] = seen.get(c, 0) + 1; total += 1
+              top = max(seen.values()) / total
+              if top > .995: bad("The first screen is blank: %.1f%% of it is one color." % (top * 100))
+              ok("The first screen shows content (%d colors sampled)." % len(seen))
+          def t_js():
+              log = adb("logcat", "-d", "-v", "brief", timeout=60).splitlines()
+              errs = [l for l in log if re.match(r"E/Capacitor/Console", l) or ("chromium" in l and re.search(r"Uncaught|SyntaxError|ReferenceError|TypeError", l))]
+              if not errs:
+                  if not any("Capacitor" in l or "chromium" in l for l in log): skip("No web page runs inside this app.")
+                  ok("No JavaScript errors while opening.")
+              bad("%d JavaScript error(s) while opening: %s" % (len(errs), re.sub(r"^[A-Z]/[^:]*:\s*", "", errs[0])[:200]), "\n".join(errs[:40]))
+          def t_cold():
+              ms = []
+              for _ in range(3):
+                  stop(); time.sleep(1); m = re.search(r"TotalTime: (\d+)", start()); time.sleep(1)
+                  if m: ms.append(int(m.group(1)))
+              if not ms: bad("Android reported no start time.")
+              v = int(statistics.median(ms)); lim = LIMITS.get("coldStartMs"); log = "Three starts: " + ", ".join(map(str, ms)) + " ms"
+              if lim and v > lim: bad("Opens in %d ms, over the %d ms limit." % (v, lim), log)
+              ok("Opens in %d ms on the emulator (phones are usually faster)." % v, log)
+          def t_memory():
+              if not pid(): start(); time.sleep(WAIT)
+              out = sh("dumpsys meminfo " + PKG); m = re.search(r"TOTAL(?: PSS)?:?\s+(\d+)", out)
+              if not m: bad("Android reported no memory use.", out)
+              mb = int(m.group(1)) / 1024; lim = LIMITS.get("memoryMB")
+              if lim and mb > lim: bad("Uses %.0f MB, over the %d MB limit." % (mb, lim), out[:3000])
+              ok("Uses %.0f MB of memory after opening." % mb, out[:3000])
+          def t_lifecycle():
+              clear_log()
+              if not pid(): start(); time.sleep(WAIT)
+              sh("input keyevent KEYCODE_HOME"); time.sleep(2); start(); time.sleep(2); alive("after going to the home screen and back")
+              sh("input keyevent KEYCODE_SLEEP"); time.sleep(2); sh("input keyevent KEYCODE_WAKEUP"); sh("wm dismiss-keyguard"); time.sleep(2); alive("after locking and unlocking the phone")
+              sh("settings put system accelerometer_rotation 0"); sh("settings put system user_rotation 1"); time.sleep(2)
+              sh("settings put system user_rotation 0"); time.sleep(2)
+              ok("Survives home and back, lock and unlock, and rotating.", "", alive("after rotating", "after-return"))
+          def t_permissions():
+              dump = sh("dumpsys package " + PKG); sec = dump.split("runtime permissions:")
+              perms = sorted(set(re.findall(r"(android\.permission\.\w+): granted=", sec[-1]))) if len(sec) > 1 else []
+              if not perms: skip("The app asks for no runtime permissions.")
+              clear_log()
+              for p in perms: sh("pm revoke %s %s" % (PKG, p))
+              start(); time.sleep(WAIT); alive("when every permission is denied")
+              stop()
+              for p in perms: sh("pm grant %s %s" % (PKG, p))
+              start(); time.sleep(WAIT); alive("when every permission is allowed")
+              ok("Runs with all %d permissions denied and with all allowed." % len(perms), "\n".join(perms))
+          def t_links():
+              dump = sh("dumpsys package " + PKG); m = re.search(r"\n\s*Schemes:\n(.*?)(?:\n\s*\n|\Z)", dump, re.S)
+              schemes = [s for s in re.findall(r"^\s+([a-z][a-z0-9+.-]*):\s*$", m.group(1) if m else "", re.M) if s not in ("http", "https", "file", "content")]
+              if not schemes: skip("The app registers no links of its own.")
+              clear_log(); last = ""
+              for s in schemes[:5]:
+                  stop(); last = sh("am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d '%s://apkforge-test' %s" % (s, PKG), timeout=90); time.sleep(3)
+                  if "Error" in last or "unable to resolve" in last: bad("Android could not open %s:// links with this app." % s, last)
+                  alive("when opened from a %s:// link" % s)
+              ok("Opens from its own links: " + ", ".join(s + "://" for s in schemes[:5]), last, shot("deep-link"))
+          def t_offline():
+              clear_log(); stop()
+              sh("svc wifi disable"); sh("svc data disable"); time.sleep(3)
+              try:
+                  start(); time.sleep(WAIT); s = alive("when opened without internet", "offline")
+              finally:
+                  sh("svc wifi enable"); sh("svc data enable"); time.sleep(5)
+              alive("when the internet came back")
+              ok("Opens without internet and keeps running when it returns.", "", s)
+          def t_stress():
+              clear_log()
+              out = sh("monkey -p %s --pct-syskeys 0 --pct-appswitch 5 --throttle 60 -s 42 -v 600" % PKG, timeout=240)
+              s = shot("after-stress"); c = crash()
+              if c: bad("Crashed during random tapping: " + crash_line(c), c, s)
+              m = re.search(r"Events injected: (\d+)", out)
+              if not m or "** Monkey aborted" in out: bad("Random tapping stopped early.", out[-3000:], s)
+              ok("No crash in %s random taps and swipes." % m.group(1), out[-1500:], s)
+
+          INSTALL, LAUNCH = "device.install", "runtime.first-launch"
+          CASES = [("device.available", t_available, None), (INSTALL, t_install, "device.available"), (LAUNCH, t_launch, INSTALL),
+                   ("runtime.screen", t_screen, LAUNCH), ("runtime.js-errors", t_js, LAUNCH), ("performance.cold-start", t_cold, LAUNCH),
+                   ("performance.memory", t_memory, LAUNCH), ("runtime.lifecycle", t_lifecycle, LAUNCH), ("runtime.permissions", t_permissions, LAUNCH),
+                   ("runtime.deeplink", t_links, LAUNCH), ("runtime.network", t_offline, LAUNCH), ("runtime.stress", t_stress, LAUNCH)]
+
+          def main():
+              post({"started": True}, tries=2)
+              for key, fn, needs in CASES:
+                  if key not in KEYS: continue
+                  t0 = time.time()
+                  if needs in KEYS and passed.get(needs) != "PASSED":
+                      r = Result("SKIPPED" if passed.get(needs) == "SKIPPED" else "BLOCKED", "Not run: \"%s\" did not pass." % needs)
+                  else:
+                      post({"activeKey": key}, tries=2)
+                      try: fn(); r = Result("ERROR", "The test ended without a result.")
+                      except Result as e: r = e
+                      except Exception as e: r = Result("ERROR", "The test itself broke: " + str(e)[:300])
+                  passed[key] = r.status; reported.append(key)
+                  print("%-24s %-8s %s" % (key, r.status, r.summary))
+                  post({"results": [{"key": key, "status": r.status, "exitCode": {"PASSED": 0, "FAILED": 1}.get(r.status), "durationMs": int((time.time() - t0) * 1000),
+                                     "summary": r.summary[:500], "log": (r.log or "")[-6000:], "screenshot": r.shot}]})
+              post({"complete": True, "allKeys": reported, "device": device})
+
+          if __name__ == "__main__":
+              if "--failed" in sys.argv:
+                  post({"complete": True, "fatal": "The Android emulator could not run the tests. Open the GitHub run for details."})
+              else: main()
+
+          PY
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          curl -fsSL --retry 3 -o "$APK_PATH" "$APK_URL"
+      - name: Test on emulator
+        id: emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 3072M
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          disable-animations: false
+          script: python3 /tmp/device.py
+      - name: Report a broken emulator
+        if: failure()
+        run: python3 /tmp/device.py --failed
