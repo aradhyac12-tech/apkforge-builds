@@ -31,9 +31,16 @@ jobs:
       BUILD_ID: ${{ github.event.inputs.build_id }}
       FINALIZE_ENDPOINT: ${{ github.event.inputs.finalize_endpoint }}
       DIAGNOSTIC_ENDPOINT: ${{ github.event.inputs.diagnostic_endpoint }}
-      DIAGNOSTIC_TOKEN: ${{ github.event.inputs.diagnostic_token }}
       REPORT: ${{ github.workspace }}/project/android-prebuild-report.txt
     steps:
+      - name: Hide private links from this log
+        shell: bash
+        run: |
+          for k in source_url apk_url logo_url screenshot_urls run_token diagnostic_token commands_b64; do
+            jq -r --arg k "$k" '.inputs[$k] // empty | (fromjson? // .) | if type == "object" then .[] else . end | tostring | select(. != "") | "::add-mask::" + .' "$GITHUB_EVENT_PATH"
+          done
+          echo "DIAGNOSTIC_TOKEN=$(jq -r '.inputs.diagnostic_token // empty' "$GITHUB_EVENT_PATH")" >> "$GITHUB_ENV"
+
       - name: Setup Node
         uses: actions/setup-node@v5
         with: { node-version: "${{ github.event.inputs.node_version }}" }
