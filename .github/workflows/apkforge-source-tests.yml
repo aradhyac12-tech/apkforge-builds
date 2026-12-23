@@ -16,6 +16,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      - name: Hide private links from this log
+        shell: bash
+        run: |
+          for k in source_url apk_url logo_url screenshot_urls run_token diagnostic_token commands_b64; do
+            jq -r --arg k "$k" '.inputs[$k] // empty | (fromjson? // .) | if type == "object" then .[] else . end | tostring | select(. != "") | "::add-mask::" + .' "$GITHUB_EVENT_PATH"
+          done
+
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ inputs.node_version }}
@@ -34,7 +41,7 @@ jobs:
         run: |
           cat > /tmp/runner.py <<'PY'
 
-          import base64, collections, io, json, os, subprocess, threading, time, urllib.request, zipfile
+          import base64, collections, io, json, os, signal, subprocess, threading, time, urllib.request, zipfile
           cmds = json.loads(base64.b64decode(os.environ["COMMANDS_B64"]).decode())
           results = []
           sent = 0
@@ -74,11 +81,11 @@ jobs:
               t = threading.Thread(target=beat, daemon=True); t.start()
               timeout = c.get("timeoutSec", 900)
               try:
-                  p = subprocess.Popen(["bash", "-o", "pipefail", "-c", c["command"]], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1, env={**os.environ, "CI": "true", "FORCE_COLOR": "0"})
+                  p = subprocess.Popen(["bash", "-o", "pipefail", "-c", c["command"]], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1, start_new_session=True, env={**os.environ, "CI": "true", "FORCE_COLOR": "0"})
                   timed_out = [False]
                   def kill():
                       timed_out[0] = True
-                      try: p.kill()
+                      try: os.killpg(p.pid, signal.SIGKILL)
                       except Exception: pass
                   timer = threading.Timer(timeout, kill); timer.start()
                   for line in p.stdout:
