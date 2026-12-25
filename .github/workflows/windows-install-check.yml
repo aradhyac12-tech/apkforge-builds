@@ -1,0 +1,33 @@
+name: Windows install check
+on:
+  push:
+    branches: [windows-test]
+    paths: [samples/runs.json]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    outputs:
+      runs: ${{ steps.r.outputs.runs }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: r
+        run: echo "runs=$(jq -c . samples/runs.json)" >> "$GITHUB_OUTPUT"
+  check:
+    needs: list
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJson(needs.list.outputs.runs) }}
+    name: ${{ matrix.run.name }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ matrix.run.id }}
+        run: ./samples/check.ps1
