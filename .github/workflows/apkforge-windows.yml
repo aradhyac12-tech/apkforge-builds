@@ -489,8 +489,8 @@ jobs:
               cli = findModule(tools, "electron-builder/cli.js") ?? fail("electron-builder is missing.");
             }
             const out = fresh(path.join(TEMP, "electron-out"));
-            const target = { installer: "nsis", portable: "portable", msi: "msi", zip: "zip" };
-            const list = cfg.outputs.map((o) => target[o]);
+            const target = { installer: "nsis", portable: "portable", msi: "msi" };
+            const list = cfg.outputs.map((o) => target[o]).filter(Boolean); // the zip is made below
             let icon = await makeIcon(cfg.kind === "web" ? webIcon(dir) : null);
             // electron-builder can't make an MSI for a program without any icon.
             if (!icon && wants("msi") && !hasElectronIcon(dir)) icon = await plainIcon();
@@ -501,7 +501,6 @@ jobs:
               "nsis.artifactName": "made-installer.${ext}",
               "portable.artifactName": "made-portable.${ext}",
               "msi.artifactName": "made-msi.${ext}",
-              "win.artifactName": "made-zip.${ext}",
               ...(icon ? { "win.icon": icon } : {}),
               // Without this the .exe keeps Electron's own name and icon.
               "win.signAndEditExecutable": true,
@@ -521,19 +520,14 @@ jobs:
               ],
               { cwd: dir, env: { CSC_IDENTITY_AUTO_DISCOVERY: "false" } },
             );
-            // Beside an MSI, electron-builder gives the zip the MSI's name, so only the ending counts.
-            const made = {
-              installer: /^made-installer\.exe$/,
-              portable: /^made-portable\.exe$/,
-              msi: /^made-.*\.msi$/,
-              zip: /^made-.*\.zip$/,
-            };
             for (const o of cfg.outputs) {
-              const f = fs.readdirSync(out).find((n) => made[o].test(n));
+              const f = fs.readdirSync(out).find((n) => new RegExp(`^made-${o}\\.(exe|msi)$`).test(n));
               if (f) fs.renameSync(path.join(out, f), path.join(MADE, finalName(o)));
             }
             const folder = state.prepackaged ?? path.join(out, "win-unpacked");
-            if (fs.existsSync(folder)) state.opens = mainExe(folder);
+            if (!fs.existsSync(folder)) return;
+            state.opens = mainExe(folder);
+            if (wants("zip")) await zipFolder(folder);
           }
 
           // ---- icons -----------------------------------------------------------------
@@ -1068,6 +1062,16 @@ jobs:
           `;
           }
 
+          /** One folder inside the zip, so unzipping doesn't scatter files. */
+          async function zipFolder(from) {
+            const named = path.join(TEMP, "zip", fileName(NAME));
+            fresh(path.dirname(named));
+            fs.cpSync(from, named, { recursive: true });
+            const file = path.join(MADE, finalName("zip"));
+            if (WIN) await run("7z", ["a", "-tzip", "-mx=7", "-bso0", file, named], { cwd: TEMP });
+            else await run("zip", ["-qr", file, path.basename(named)], { cwd: path.dirname(named) });
+          }
+
           /** Installer, MSI and zip from a finished program folder. */
           async function packageFolder() {
             const left = cfg.outputs.filter((o) => !exists(MADE, finalName(o)));
@@ -1081,15 +1085,7 @@ jobs:
             if (state.noFolder || !fs.existsSync(WORK)) return;
             const icon = fs.existsSync(path.join(TEMP, "app.ico")) ? path.join(TEMP, "app.ico") : null;
             const about = { name: NAME, id: ID, version: VERSION, exe: state.exe, folder: WORK, icon };
-            if (left.includes("zip")) {
-              // One folder inside, so unzipping doesn't scatter files.
-              const named = path.join(TEMP, "zip", fileName(NAME));
-              fresh(path.dirname(named));
-              fs.cpSync(WORK, named, { recursive: true });
-              const file = path.join(MADE, finalName("zip"));
-              if (WIN) await run("7z", ["a", "-tzip", "-mx=7", "-bso0", file, named], { cwd: TEMP });
-              else await run("zip", ["-qr", file, path.basename(named)], { cwd: path.dirname(named) });
-            }
+            if (left.includes("zip")) await zipFolder(WORK);
             if (!state.exe) return;
             if (left.includes("installer")) {
               const iss = path.join(TEMP, "setup.iss");
