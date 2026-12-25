@@ -122,6 +122,29 @@ jobs:
           fi
           ls -la | head -n 40
 
+      - name: Find the Node version Capacitor needs (for the install)
+        id: project_node
+        working-directory: project
+        shell: bash
+        run: |
+          node - <<'NODEEOF'
+          const fs = require('fs');
+          const read = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { return {}; } };
+          const first = (v) => Number((/[0-9]+/.exec(String(v || '')) || [0])[0]);
+          const run = Number(process.versions.node.split('.')[0]);
+          const engine = (read('node_modules/@capacitor/cli/package.json').engines || {}).node;
+          const pkg = read('package.json');
+          const deps = Object.assign({}, pkg.dependencies, pkg.devDependencies);
+          const major = Math.max(first(deps['@capacitor/core']), first(deps['@capacitor/cli']));
+          const need = engine ? first(engine) : major >= 9 ? 24 : 0;
+          const change = need > run;
+          console.log('[node] Running Node ' + run + (need ? ', Capacitor needs ' + need + ' or newer' : '') + (change ? ' - switching to ' + need : ''));
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'switch=' + change + '\nversion=' + need + '\n');
+          NODEEOF
+      - name: Use that Node version (for the install)
+        if: steps.project_node.outputs.switch == 'true'
+        uses: actions/setup-node@v5
+        with: { node-version: "${{ steps.project_node.outputs.version }}" }
       - name: Toolchain preflight (SOURCE_VALIDATION)
         working-directory: project
         run: |
@@ -328,19 +351,10 @@ jobs:
           if node -e "require.resolve('@capacitor/cli')" 2>/dev/null; then
             log "[capacitor] CLI present"
           else
-            log "REPAIR: Capacitor CLI missing — installing @capacitor/core @capacitor/cli with $PM"
-            $ADD_CMD @capacitor/core @capacitor/cli || fail "Could not install the Capacitor CLI with $PM."
+            CAP_MAJOR="$(node -p "JSON.parse(require('fs').readFileSync('node_modules/@capacitor/core/package.json','utf8')).version.split('.')[0]" 2>/dev/null || echo 8)"
+            log "REPAIR: Capacitor CLI missing — installing @capacitor/core and @capacitor/cli $CAP_MAJOR with $PM"
+            $ADD_CMD "@capacitor/core@^$CAP_MAJOR" "@capacitor/cli@^$CAP_MAJOR" || fail "Could not install the Capacitor CLI with $PM."
           fi
-
-          # One Node version for the entire build. APKForge already raises the
-          # dispatched node_version to Capacitor's minimum, so a mismatch here is
-          # a hard failure rather than a silent mid-build toolchain switch.
-          REQ_NODE="$(node -e "try{const p=require('@capacitor/cli/package.json');const m=String((p.engines&&p.engines.node)||'').match(/(\d+)/);console.log(m?m[1]:'')}catch(e){console.log('')}" 2>/dev/null || echo "")"
-          CUR_NODE="$(node -p "process.versions.node.split('.')[0]")"
-          if [ -n "$REQ_NODE" ] && [ "$CUR_NODE" -lt "$REQ_NODE" ]; then
-            fail "The installed Capacitor CLI requires Node >= $REQ_NODE but this build runs on Node $CUR_NODE. Raise the project's Node version (.nvmrc / engines.node) to $REQ_NODE or newer and rebuild — we do not switch Node midway through a build."
-          fi
-          log "[node] Single build Node version: $CUR_NODE (Capacitor CLI requires >= ${REQ_NODE:-unknown})"
 
           CORE_MAJOR="$(node -e "try{console.log(require('@capacitor/core/package.json').version.split('.')[0])}catch(e){console.log('')}" 2>/dev/null || echo "")"
           ANDROID_MAJOR="$(node -e "try{console.log(require('@capacitor/android/package.json').version.split('.')[0])}catch(e){console.log('')}" 2>/dev/null || echo "")"
@@ -797,9 +811,31 @@ jobs:
           NODEEOF
           log "[oauth-diagnostics] Sanitized runtime diagnostics injected"
 
-      # One Node version for the whole build. APKForge raises the dispatched
-      # node_version to the Capacitor minimum before dispatch, so there is no
-      # mid-build toolchain switch to reason about.
+      # The installed CLI has the last word: the dependency repair above can
+      # have moved it to a newer major than package.json suggested.
+      - name: Find the Node version Capacitor needs (for the native build)
+        id: native_node
+        working-directory: project
+        shell: bash
+        run: |
+          node - <<'NODEEOF'
+          const fs = require('fs');
+          const read = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { return {}; } };
+          const first = (v) => Number((/[0-9]+/.exec(String(v || '')) || [0])[0]);
+          const run = Number(process.versions.node.split('.')[0]);
+          const engine = (read('node_modules/@capacitor/cli/package.json').engines || {}).node;
+          const pkg = read('package.json');
+          const deps = Object.assign({}, pkg.dependencies, pkg.devDependencies);
+          const major = Math.max(first(deps['@capacitor/core']), first(deps['@capacitor/cli']));
+          const need = engine ? first(engine) : major >= 9 ? 24 : 0;
+          const change = need > run;
+          console.log('[node] Running Node ' + run + (need ? ', Capacitor needs ' + need + ' or newer' : '') + (change ? ' - switching to ' + need : ''));
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'switch=' + change + '\nversion=' + need + '\n');
+          NODEEOF
+      - name: Use that Node version (for the native build)
+        if: steps.native_node.outputs.switch == 'true'
+        uses: actions/setup-node@v5
+        with: { node-version: "${{ steps.native_node.outputs.version }}" }
       - name: Verify native Node runtime
         working-directory: project
         run: |
@@ -807,10 +843,10 @@ jobs:
           log() { echo "$1" | tee -a "$REPORT"; }
           fail() { echo "PREBUILD_VALIDATION_FAILED: $1" | tee -a "$REPORT"; echo "::error::$1"; exit 1; }
           NATIVE_NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]")"
-          log "[native-env] Node (same as web phase): $(node --version)"
+          log "[native-env] Node: $(node --version)"
           CLI_REQ="$(node -e "try{const p=require('@capacitor/cli/package.json');const m=String((p.engines&&p.engines.node)||'').match(/(\d+)/);console.log(m?m[1]:'')}catch(e){console.log('')}" 2>/dev/null || echo "")"
           if [ -n "$CLI_REQ" ] && [ "$NATIVE_NODE_MAJOR" -lt "$CLI_REQ" ]; then
-            fail "The installed Capacitor CLI requires Node.js >=$CLI_REQ, but this build runs on $(node --version). Set .nvmrc / engines.node to $CLI_REQ or newer and rebuild."
+            fail "The installed Capacitor CLI requires Node.js >=$CLI_REQ, but this build runs on $(node --version)."
           fi
           npx --no-install cap --version | tee -a "$REPORT" || fail "The locally installed Capacitor CLI cannot run on Node $(node --version)."
 
