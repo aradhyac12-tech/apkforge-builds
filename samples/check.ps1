@@ -44,7 +44,9 @@ function Try-Install($file, $label, $how) {
   if ($file -like "*.msi") { $x = (Start-Process msiexec -ArgumentList "/x", "`"$file`"", "/qn" -Wait -PassThru).ExitCode }
   else {
     $u = if ($e.QuietUninstallString) { $e.QuietUninstallString } else { "$($e.UninstallString) /VERYSILENT /S" }
-    cmd /c "`"$u`""; $x = $LASTEXITCODE
+    $m = [regex]::Match($u, '^"([^"]+)"\s*(.*)$')
+    Say "$label uninstaller: $u"
+    $x = (Start-Process $m.Groups[1].Value -ArgumentList $m.Groups[2].Value -Wait -PassThru).ExitCode
   }
   Start-Sleep 8
   $left = @(Programs | Where-Object { $_.PSPath -notin $p0 }).Count + @(Links | Where-Object { $_ -notin $l0 }).Count
