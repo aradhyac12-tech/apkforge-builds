@@ -1,0 +1,1438 @@
+name: APKForge Windows
+run-name: "APKForge Windows - ${{ inputs.build_id }}"
+on:
+  workflow_dispatch:
+    inputs:
+      build_id: { description: "APKForge build id", required: true }
+      source_url: { description: "Signed URL to source zip", required: true }
+      logo_url: { description: "Optional signed URL to an icon", required: false, default: "" }
+      app_name: { description: "Program name", required: true }
+      app_id: { description: "Reverse-DNS app id", required: true }
+      config: { description: "What to build, as JSON", required: true }
+      node_version: { description: "Node.js major version", required: false, default: "22" }
+
+permissions: {}
+
+jobs:
+  build:
+    # Has Visual Studio, .NET, Rust, Inno Setup and WiX already installed.
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - name: Hide private links from this log
+        shell: bash
+        run: |
+          for k in source_url apk_url logo_url screenshot_urls run_token diagnostic_token commands_b64; do
+            jq -r --arg k "$k" '.inputs[$k] // empty | (fromjson? // .) | if type == "object" then .[] else . end | tostring | select(. != "") | "::add-mask::" + .' "$GITHUB_EVENT_PATH"
+          done
+
+      - name: Prepare the builder
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/builder.mjs" <<'APKFORGE_BUILDER'
+          // Runs on GitHub's Windows machine (windows-workflow.ts puts it there) and
+          // turns one project into the Windows files that were asked for.
+          //   node builder.mjs fetch | install | build | package | check
+          // Everything it needs comes from the run's own inputs, never from the shell, so
+          // a project's name can't become a command. It also runs on Linux for the tests.
+          import { spawn, spawnSync } from "node:child_process";
+          import { createHash } from "node:crypto";
+          import fs from "node:fs";
+          import path from "node:path";
+          import { fileURLToPath, pathToFileURL } from "node:url";
+
+          const WIN = process.platform === "win32";
+          const TEMP = path.resolve(process.env.RUNNER_TEMP || "/tmp/apkforge");
+          const SRC = path.join(TEMP, "src");
+          const WORK = path.join(TEMP, "work"); // the program's folder, before packaging
+          const MADE = path.join(TEMP, "made"); // finished files, with their final names
+          const STATE = path.join(TEMP, "pc-state.json");
+          const SHELL_ELECTRON = "^45.8.0";
+          const SHELL_BUILDER = "^26.18.0";
+
+          const readJson = (f, or) => {
+            try {
+              return JSON.parse(fs.readFileSync(f, "utf8").replace(/^\uFEFF/, ""));
+            } catch {
+              return or;
+            }
+          };
+          const inputs = readJson(process.env.GITHUB_EVENT_PATH, {}).inputs ?? {};
+          const cfg = JSON.parse(inputs.config || "{}");
+          const state = readJson(STATE, { notes: [] });
+          const save = () => fs.writeFileSync(STATE, JSON.stringify(state));
+          const log = (s) => console.log(`[pc] ${s}`);
+          const note = (s) => {
+            log(s);
+            if (!state.notes.includes(s)) state.notes.push(s);
+            save();
+          };
+
+          export class BuildError extends Error {}
+          const fail = (s) => {
+            throw new BuildError(s);
+          };
+
+          // ---- names -----------------------------------------------------------------
+
+          /** A name Windows accepts for a file, a folder and a Start menu entry. */
+          export const cleanName = (s) =>
+            String(s ?? "")
+              .replace(/[\\/:*?"<>|{}%\u0000-\u001f]+/g, " ")
+              .replace(/\s+/g, " ")
+              .trim()
+              .replace(/[. ]+$/, "")
+              .slice(0, 60) || "App";
+          export const fileName = (s) =>
+            cleanName(s)
+              .normalize("NFKD")
+              .replace(/[^A-Za-z0-9._-]+/g, "-")
+              .replace(/^[-.]+|[-.]+$/g, "") || "App";
+          export const semver = (v) => String(v).split(".").slice(0, 3).join(".");
+          /** MSI allows 255.255.65535. */
+          export const msiVersion = (v) =>
+            semver(v)
+              .split(".")
+              .map((n, i) => Math.min(Number(n) || 0, i < 2 ? 255 : 65535))
+              .join(".");
+          /** The same id for the same app every time, so a new version replaces the old one. */
+          export const stableGuid = (s) => {
+            const h = createHash("sha1").update(`apkforge:${s}`).digest("hex");
+            return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`.toUpperCase();
+          };
+          /** A fixed local port per app, so what the web app saved is still there next time. */
+          export const portFor = (id) =>
+            20000 + (createHash("sha1").update(id).digest().readUInt16BE(0) % 20000);
+
+          const NAME = cleanName(inputs.app_name || "App");
+          const ID = inputs.app_id || "app.apkforge.program";
+          const VERSION = cfg.version || "1.0.0";
+          const wants = (o) => (cfg.outputs ?? []).includes(o);
+          const ENDING = {
+            installer: "-Setup.exe",
+            portable: "-Portable.exe",
+            msi: ".msi",
+            zip: "-Folder.zip",
+          };
+          const finalName = (o) => `${fileName(NAME)}-${VERSION}${ENDING[o]}`;
+
+          // ---- files -----------------------------------------------------------------
+
+          const exists = (...p) => fs.existsSync(path.join(...p));
+          const fresh = (dir) => {
+            fs.rmSync(dir, { recursive: true, force: true });
+            fs.mkdirSync(dir, { recursive: true });
+            return dir;
+          };
+          function walk(dir, out = [], root = dir) {
+            for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+              const p = path.join(dir, e.name);
+              if (e.isDirectory()) walk(p, out, root);
+              else if (e.isFile()) out.push(path.relative(root, p));
+            }
+            return out;
+          }
+          const projectDir = () => {
+            const dir = path.resolve(SRC, cfg.path || ".");
+            if (dir !== SRC && !dir.startsWith(SRC + path.sep))
+              fail("The project folder is outside the zip.");
+            if (!fs.existsSync(dir)) fail(`The folder ${cfg.path} is not in the zip.`);
+            return dir;
+          };
+          const projectFile = () => {
+            const f = path.resolve(projectDir(), cfg.file || "");
+            if (!f.startsWith(SRC + path.sep) || !fs.existsSync(f)) fail(`${cfg.file} is not in the zip.`);
+            return f;
+          };
+
+          // ---- commands --------------------------------------------------------------
+
+          const ERROR_LINE =
+            /\berror\b[^:]{0,40}:|\bError: |ERR!|ERROR:|Exception:|ModuleNotFoundError|Cannot find|not found|fatal/i;
+          const NOISE = /A complete log of this run|npm error (Lifecycle|command|path|code \d)|0 Error/i;
+
+          /** Runs a program, shows everything it prints, and keeps the end for the reason. */
+          function run(cmd, args, { cwd = projectDir(), env, shell = false, soft = false } = {}) {
+            console.log(`\n> ${path.basename(cmd)} ${args.join(" ")}`);
+            return new Promise((resolve, reject) => {
+              const p = spawn(cmd, args, {
+                cwd,
+                shell,
+                env: { ...process.env, ...env },
+                stdio: ["ignore", "pipe", "pipe"],
+              });
+              let tail = "";
+              for (const s of [p.stdout, p.stderr])
+                s.on("data", (d) => {
+                  process.stdout.write(d);
+                  tail = (tail + d).slice(-60_000);
+                });
+              const done = (code, why) => {
+                const lines = tail.split(/\r?\n/).filter((l) => ERROR_LINE.test(l) && !NOISE.test(l));
+                const reason = (why || lines[0] || `it ended with code ${code}`)
+                  .replace(/\u001b\[[0-9;]*m/g, "")
+                  .replaceAll(SRC + path.sep, "")
+                  .trim();
+                if (code === 0 || soft) resolve({ code, tail, reason });
+                else reject(new BuildError(`${path.basename(cmd)}: ${reason.slice(0, 300)}`));
+              };
+              p.on("error", (e) => done(1, e.message));
+              p.on("close", (code) => done(code ?? 1));
+            });
+          }
+          /** npm, pnpm and yarn are scripts on Windows, which need a shell. Fixed words only. */
+          const runLine = (line, opts) => run(line, [], { ...opts, shell: true });
+          const output = (cmd, args) => {
+            const r = spawnSync(cmd, args, { encoding: "utf8", cwd: projectDir() });
+            return r.status === 0 ? r.stdout.trim() : "";
+          };
+
+          // ---- fetch -----------------------------------------------------------------
+
+          async function fetchSource() {
+            fresh(SRC);
+            fresh(MADE);
+            if (!cfg.kind) fail("The build has no project to work on.");
+            const zip = path.join(TEMP, "source.zip");
+            const res = await fetch(inputs.source_url);
+            if (!res.ok) fail(`The project could not be downloaded (${res.status}). Start the build again.`);
+            fs.writeFileSync(zip, Buffer.from(await res.arrayBuffer()));
+            if (WIN) await run("7z", ["x", "-y", "-bso0", `-o${SRC}`, zip], { cwd: TEMP });
+            else await run("unzip", ["-q", "-o", zip, "-d", SRC], { cwd: TEMP });
+            if (inputs.logo_url) {
+              const logo = await fetch(inputs.logo_url).catch(() => null);
+              if (logo?.ok)
+                fs.writeFileSync(path.join(TEMP, "logo.png"), Buffer.from(await logo.arrayBuffer()));
+              else note("Your icon could not be downloaded, so the program keeps its own.");
+            }
+            const dir = projectDir();
+            const globalJson = [dir, SRC]
+              .map((d) => path.join(d, "global.json"))
+              .find((f) => fs.existsSync(f));
+            const out = {
+              node: ["electron", "web", "tauri"].includes(cfg.kind),
+              python: cfg.kind === "python",
+              python_version: cfg.python || "3.12",
+              global_json: cfg.kind === "dotnet" && globalJson ? globalJson : "",
+            };
+            if (process.env.GITHUB_OUTPUT)
+              fs.appendFileSync(
+                process.env.GITHUB_OUTPUT,
+                Object.entries(out)
+                  .map(([k, v]) => `${k}=${v}\n`)
+                  .join(""),
+              );
+            state.notes = [];
+            save();
+            log(`${cfg.kind} project in ${cfg.path || "."}, ${walk(SRC).length} files`);
+          }
+
+          // ---- Node projects ---------------------------------------------------------
+
+          const LOCKS = [
+            ["bun.lock", "bun"],
+            ["bun.lockb", "bun"],
+            ["pnpm-lock.yaml", "pnpm"],
+            ["yarn.lock", "yarn"],
+            ["package-lock.json", "npm"],
+            ["npm-shrinkwrap.json", "npm"],
+          ];
+          const INSTALL = {
+            npm: ["npm ci --no-audit --no-fund", "npm install --no-audit --no-fund"],
+            pnpm: ["pnpm install --frozen-lockfile", "pnpm install --no-frozen-lockfile"],
+            yarn: ["yarn install --immutable", "yarn install"],
+            bun: ["bun install --frozen-lockfile", "bun install"],
+          };
+
+          /** Package manager and the folder that holds the lockfile (a parent, in a monorepo). */
+          export function packageManager(dir, top) {
+            const declared = String(readJson(path.join(dir, "package.json"), {}).packageManager ?? "");
+            for (let d = dir; ; d = path.dirname(d)) {
+              const names = LOCKS.filter(([f]) => exists(d, f)).map(([, pm]) => pm);
+              const field = Object.keys(INSTALL).find((pm) => declared.startsWith(pm));
+              if (names.length) {
+                const pm = field ?? names[0];
+                return { pm, root: d, locked: names.includes(pm) };
+              }
+              if (d === top || path.dirname(d) === d) return { pm: field ?? "npm", root: dir, locked: false };
+            }
+          }
+
+          async function installNode() {
+            const dir = projectDir();
+            if (!exists(dir, "package.json")) return;
+            const { pm, root, locked } = packageManager(dir, SRC);
+            log(`Package manager: ${pm}${locked ? "" : ", no lockfile"}`);
+            if (pm === "bun") await runLine("npm install -g bun --no-audit --no-fund", { cwd: TEMP });
+            if (pm === "pnpm" || pm === "yarn") {
+              const r = await runLine("corepack enable", { cwd: root, soft: true });
+              if (r.code) await runLine(`npm install -g ${pm} --no-audit --no-fund`, { cwd: TEMP });
+            }
+            if (locked) {
+              const r = await runLine(INSTALL[pm][0], { cwd: root, soft: true });
+              if (r.code === 0) return;
+              note("The lockfile didn't fit package.json, so newer package versions may have been used.");
+            }
+            await runLine(INSTALL[pm][1], { cwd: root });
+          }
+
+          /**
+           * A lockfile written on a phone or on Linux can leave out the Windows parts of
+           * tools like Rollup or Tailwind. Installing without it brings them in.
+           */
+          const MISSING_WINDOWS_PART =
+            /Cannot find (native binding|module).*|(win32-x64|windows).*(not found|missing)/i;
+          async function runScript(line, cwd) {
+            const first = await runLine(line, { cwd, soft: true });
+            if (first.code === 0) return;
+            if (
+              MISSING_WINDOWS_PART.test(first.tail) &&
+              /win32|windows|native binding|npm\/cli/i.test(first.tail)
+            ) {
+              const { pm, root } = packageManager(projectDir(), SRC);
+              if (pm === "npm") {
+                note("The lockfile had no Windows parts, so the packages were installed again without it.");
+                fs.rmSync(path.join(root, "node_modules"), { recursive: true, force: true });
+                for (const f of ["package-lock.json", "npm-shrinkwrap.json"])
+                  fs.rmSync(path.join(root, f), { force: true });
+                await runLine(INSTALL.npm[1], { cwd: root });
+                await runLine(line, { cwd });
+                return;
+              }
+            }
+            fail(`Your project's own build failed: ${first.reason.slice(0, 260)}`);
+          }
+
+          /** The build script without its packaging part, which this builder does itself. */
+          export function webBuildScript(scripts = {}) {
+            const packs = /electron-builder|electron-forge|electron-packager/;
+            const direct = scripts["build"];
+            if (direct && !packs.test(direct)) return { script: "build" };
+            if (direct) {
+              const kept = direct
+                .split("&&")
+                .map((s) => s.trim())
+                .filter((s) => s && !packs.test(s));
+              if (kept.length) return { command: kept.join(" && ") };
+            }
+            for (const n of ["build:renderer", "build:app", "build:web", "compile"])
+              if (scripts[n] && !packs.test(scripts[n])) return { script: n };
+            return {};
+          }
+
+          async function buildScripts(dir) {
+            const { pm } = packageManager(dir, SRC);
+            const { script, command } = webBuildScript(readJson(path.join(dir, "package.json"), {}).scripts);
+            if (script) await runScript(`${pm} run ${script}`, dir);
+            else if (command) {
+              // Through npm, so the project's own tools are found.
+              const file = path.join(dir, "package.json");
+              const pkg = readJson(file, {});
+              pkg.scripts["apkforge-build"] = command;
+              fs.writeFileSync(file, JSON.stringify(pkg, null, 2));
+              await runScript(`${pm} run apkforge-build`, dir);
+            }
+          }
+
+          /** The folder with the finished web pages. */
+          export function webOutput(dir, wanted) {
+            const list = [wanted, "dist", "build", "out", "www", ".output/public", "public"].filter(Boolean);
+            for (const c of list) {
+              const p = path.resolve(dir, c);
+              if (p !== dir && !p.startsWith(dir + path.sep)) continue;
+              if (exists(p, "index.html")) return p;
+              if (!fs.existsSync(p) || c === "public") continue;
+              // Angular and others put it one or two folders deeper.
+              const deeper = walk(p)
+                .filter((f) => path.basename(f) === "index.html" && f.split(path.sep).length <= 3)
+                .sort((a, b) => a.length - b.length)[0];
+              if (deeper) return path.dirname(path.join(p, deeper));
+            }
+            return exists(dir, "index.html") && !exists(dir, "package.json") ? dir : null;
+          }
+
+          async function buildWeb() {
+            const dir = projectDir();
+            if (exists(dir, "package.json")) await buildScripts(dir);
+            const pages = webOutput(dir, cfg.webDir);
+            if (!pages)
+              fail("The project was built, but no index.html came out of it, so there is no page to open.");
+            log(`Web pages: ${path.relative(SRC, pages) || "."}`);
+            const shell = fresh(path.join(TEMP, "shell"));
+            fs.cpSync(pages, path.join(shell, "app"), {
+              recursive: true,
+              filter: (f) => !/[\\/](node_modules|\.git|android|ios)$/.test(f),
+            });
+            const here = path.dirname(fileURLToPath(import.meta.url));
+            fs.copyFileSync(path.join(here, "shell-main.cjs"), path.join(shell, "main.cjs"));
+            fs.writeFileSync(
+              path.join(shell, "app.config.json"),
+              JSON.stringify({ name: NAME, port: portFor(ID) }),
+            );
+            fs.writeFileSync(
+              path.join(shell, "package.json"),
+              JSON.stringify(
+                {
+                  name: fileName(NAME).toLowerCase(),
+                  productName: NAME,
+                  version: semver(VERSION),
+                  description: NAME,
+                  author: NAME,
+                  private: true,
+                  main: "main.cjs",
+                  devDependencies: { electron: SHELL_ELECTRON, "electron-builder": SHELL_BUILDER },
+                  build: {
+                    files: ["main.cjs", "app.config.json", "app/**"],
+                    nsis: { oneClick: false, allowToChangeInstallationDirectory: true },
+                    msi: { perMachine: true },
+                  },
+                },
+                null,
+                2,
+              ),
+            );
+            await runLine("npm install --no-audit --no-fund", { cwd: shell });
+            state.electron = shell;
+          }
+
+          async function buildElectron() {
+            const dir = projectDir();
+            await buildScripts(dir);
+            const file = path.join(dir, "package.json");
+            const pkg = readJson(file, null) ?? fail("package.json could not be read.");
+            let changed = false;
+            // electron-builder refuses these as normal dependencies.
+            for (const n of ["electron", "electron-builder"])
+              if (pkg.dependencies?.[n]) {
+                pkg.devDependencies = { ...pkg.devDependencies, [n]: pkg.dependencies[n] };
+                delete pkg.dependencies[n];
+                changed = true;
+              }
+            if (!/^\d+\.\d+\.\d+/.test(pkg.version ?? "") || pkg.version !== semver(VERSION)) {
+              pkg.version = semver(VERSION);
+              changed = true;
+            }
+            if (!pkg.author) {
+              pkg.author = NAME; // MSI needs a maker's name
+              changed = true;
+            }
+            if (!pkg.description) {
+              pkg.description = NAME;
+              changed = true;
+            }
+            if (changed) fs.writeFileSync(file, JSON.stringify(pkg, null, 2));
+            state.electron = dir;
+
+            const all = { ...pkg.dependencies, ...pkg.devDependencies };
+            if (all["@electron-forge/cli"]) {
+              // Forge projects are built by Forge; only the packaging is done here.
+              const cli = findModule(dir, "@electron-forge/cli/dist/electron-forge.js");
+              if (!cli) fail("Electron Forge is listed but was not installed.");
+              await run(process.execPath, [cli, "package", "--platform", "win32", "--arch", "x64"], {
+                cwd: dir,
+              });
+              const out = path.join(dir, "out");
+              const folder = exists(out) && fs.readdirSync(out).find((n) => /win32-x64$/.test(n));
+              if (!folder) fail("Electron Forge made no Windows program folder.");
+              state.prepackaged = path.join(out, folder);
+            }
+          }
+
+          function findModule(from, file) {
+            for (let d = from; ; d = path.dirname(d)) {
+              const f = path.join(d, "node_modules", file);
+              if (fs.existsSync(f)) return f;
+              if (path.dirname(d) === d) return null;
+            }
+          }
+
+          /**
+           * With no place to publish updates to, electron-builder stops at its update
+           * files, so projects that don't publish get a config that says "nowhere".
+           */
+          function withoutPublishing(dir) {
+            const own = readJson(path.join(dir, "package.json"), {}).build;
+            const file = fs
+              .readdirSync(dir)
+              .find((n) => /^electron-builder\.(ya?ml|json5?|toml|[cm]?[jt]s)$/.test(n));
+            if (own ? own.publish : file && /\bpublish\b/.test(fs.readFileSync(path.join(dir, file), "utf8")))
+              return [];
+            const config = own ?? (file ? { extends: `file:./${file}` } : {});
+            fs.writeFileSync(
+              path.join(dir, "apkforge-builder.json"),
+              JSON.stringify({ ...config, publish: null }),
+            );
+            return ["--config", "apkforge-builder.json"];
+          }
+
+          async function packageElectron() {
+            const dir = state.electron;
+            let cli = findModule(dir, "electron-builder/cli.js");
+            if (!cli) {
+              // Kept outside the project, so its own packages stay as they are.
+              const tools = fresh(path.join(TEMP, "tools"));
+              fs.writeFileSync(path.join(tools, "package.json"), '{"private":true}');
+              await runLine(`npm install electron-builder@${SHELL_BUILDER.slice(1)} --no-audit --no-fund`, {
+                cwd: tools,
+              });
+              cli = findModule(tools, "electron-builder/cli.js") ?? fail("electron-builder is missing.");
+            }
+            const out = fresh(path.join(TEMP, "electron-out"));
+            const target = { installer: "nsis", portable: "portable", msi: "msi", zip: "zip" };
+            const list = cfg.outputs.map((o) => target[o]);
+            const icon = await makeIcon(cfg.kind === "web" ? webIcon(dir) : null);
+            const set = {
+              "directories.output": out,
+              productName: NAME,
+              appId: ID,
+              "nsis.artifactName": "made-installer.${ext}",
+              "portable.artifactName": "made-portable.${ext}",
+              "msi.artifactName": "made-msi.${ext}",
+              "win.artifactName": "made-zip.${ext}",
+              ...(icon ? { "win.icon": icon } : {}),
+              // Without this the .exe keeps Electron's own name and icon.
+              "win.signAndEditExecutable": true,
+            };
+            await run(
+              process.execPath,
+              [
+                cli,
+                "--win",
+                ...(list.length ? list : ["dir"]),
+                "--x64",
+                "--publish",
+                "never",
+                ...withoutPublishing(dir),
+                ...(state.prepackaged ? ["--prepackaged", state.prepackaged] : []),
+                ...Object.entries(set).map(([k, v]) => `-c.${k}=${v}`),
+              ],
+              { cwd: dir, env: { CSC_IDENTITY_AUTO_DISCOVERY: "false" } },
+            );
+            for (const o of cfg.outputs) {
+              const f = fs
+                .readdirSync(out)
+                .find((n) => n.startsWith(`made-${o}.`) && !/blockmap|\.yml$/.test(n));
+              if (f) fs.renameSync(path.join(out, f), path.join(MADE, finalName(o)));
+            }
+            const folder = state.prepackaged ?? path.join(out, "win-unpacked");
+            if (fs.existsSync(folder)) state.opens = mainExe(folder);
+          }
+
+          // ---- icons -----------------------------------------------------------------
+
+          function webIcon(shell) {
+            const names = [
+              "icon-512",
+              "icon-512x512",
+              "logo512",
+              "android-chrome-512x512",
+              "icon",
+              "logo",
+              "icon-192",
+              "logo192",
+              "apple-touch-icon",
+            ];
+            const src = projectDir();
+            for (const f of [
+              "assets/icon.png",
+              "assets/icon-only.png",
+              "assets/logo.png",
+              "resources/icon.png",
+            ])
+              if (exists(src, f)) return path.join(src, f);
+            for (const d of ["", "icons", "images", "img", "assets"])
+              for (const n of names)
+                if (exists(shell, "app", d, `${n}.png`)) return path.join(shell, "app", d, `${n}.png`);
+            return null;
+          }
+
+          /** A Windows .ico from the icon that was uploaded, or from the project's own. */
+          async function makeIcon(own) {
+            const logo = path.join(TEMP, "logo.png");
+            const src = fs.existsSync(logo) ? logo : own;
+            if (!src) return null;
+            const ico = path.join(TEMP, "app.ico");
+            const r = await run(
+              WIN ? "magick" : "convert",
+              [
+                src,
+                "-background",
+                "none",
+                "-resize",
+                "256x256",
+                "-gravity",
+                "center",
+                "-extent",
+                "256x256",
+                "-define",
+                "icon:auto-resize=256,128,64,48,32,16",
+                ico,
+              ],
+              { cwd: TEMP, soft: true },
+            );
+            if (r.code === 0 && fs.existsSync(ico)) return ico;
+            note("The icon could not be read, so the program keeps its default one.");
+            return null;
+          }
+
+          // ---- .NET ------------------------------------------------------------------
+
+          async function buildDotnet() {
+            const proj = projectFile();
+            const props = readJsonText(
+              output("dotnet", [
+                "msbuild",
+                proj,
+                "-getProperty:AssemblyName",
+                "-getProperty:TargetFramework",
+                ...(cfg.framework ? [`-p:TargetFramework=${cfg.framework}`] : []),
+              ]),
+            )?.Properties;
+            const exe = `${props?.AssemblyName || path.parse(proj).name}.exe`;
+            const old = /^net4/.test(props?.TargetFramework || cfg.framework || "");
+            const icon = await makeIcon(null);
+            const publish = (out, extra) =>
+              run("dotnet", [
+                "publish",
+                proj,
+                "-c",
+                "Release",
+                ...(cfg.framework ? ["-f", cfg.framework] : []),
+                ...(old ? [] : ["-r", "win-x64", "--self-contained", "true"]),
+                "-o",
+                fresh(out),
+                "-nologo",
+                "-p:DebugType=none",
+                "-p:DebugSymbols=false",
+                ...(cfg.version ? [`-p:Version=${VERSION}`] : []),
+                ...(icon ? [`-p:ApplicationIcon=${icon}`] : []),
+                ...(WIN ? [] : ["-p:EnableWindowsTargeting=true"]),
+                ...extra,
+              ]);
+            // A plain folder: the form that works with every library.
+            await publish(WORK, ["-p:PublishSingleFile=false"]);
+            state.exe = exists(WORK, exe) ? exe : mainExe(WORK, true);
+            if (!state.exe) fail("The project was built, but no .exe came out of it.");
+            if (!wants("portable")) return;
+
+            if (old) {
+              const files = walk(WORK).filter((x) => !/\.(config|xml|pdb)$/i.test(x));
+              if (files.length === 1) state.single = path.join(WORK, files[0]);
+              return;
+            }
+            const one = path.join(TEMP, "single");
+            const single = ["-p:PublishSingleFile=true", "-p:EnableCompressionInSingleFile=true"];
+            await publish(one, [...single, "-p:IncludeNativeLibrariesForSelfExtract=true"]);
+            const extra = () => walk(one).filter((x) => x !== state.exe && !/\.(pdb|xml)$/i.test(x));
+            if (extra().length) {
+              // Files the program expects beside it have to travel inside the .exe too.
+              log(`Also packing ${extra().length} extra files into the portable .exe`);
+              await publish(one, [...single, "-p:IncludeAllContentForSelfExtract=true"]);
+              note(
+                "The portable .exe unpacks itself into a temporary folder each time it starts. Settings the program saves beside itself are lost there; use the installer if it does that.",
+              );
+            }
+            if (extra().length) log(`Left outside: ${extra().slice(0, 5).join(", ")}`);
+            else state.single = path.join(one, state.exe);
+          }
+          const readJsonText = (t) => {
+            try {
+              return JSON.parse(t);
+            } catch {
+              return null;
+            }
+          };
+
+          // ---- Python ----------------------------------------------------------------
+
+          const python = () => (WIN ? "python" : "python3");
+          async function installPython() {
+            const dir = projectDir();
+            const pip = ["-m", "pip", "install", "--disable-pip-version-check"];
+            if (exists(dir, "requirements.txt")) await run(python(), [...pip, "-r", "requirements.txt"]);
+            else if (exists(dir, "pyproject.toml")) {
+              const r = await run(python(), [...pip, "."], { soft: true });
+              if (r.code)
+                note(`The packages in pyproject.toml could not be installed: ${r.reason.slice(0, 200)}`);
+            } else note("There is no requirements.txt, so only Python's own modules are included.");
+            await run(python(), [...pip, "pyinstaller"]);
+          }
+
+          /** Pictures, sounds, texts and data the program may open: everything that isn't code. */
+          export function pythonData(dir) {
+            const skip =
+              /^(\.|venv$|env$|build$|dist$|tests?$|docs?$|__pycache__$|node_modules$|.*\.egg-info$)/i;
+            const notData =
+              /\.(py|pyw|pyc|pyi|spec|md|rst|toml|cfg|lock|bat|sh|ps1)$|^(requirements.*\.txt|LICENSE.*|Pipfile|Dockerfile|Makefile|environment\.ya?ml)$/i;
+            const out = [];
+            for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (skip.test(e.name)) continue;
+              if (e.isFile() && !notData.test(e.name)) out.push([e.name, "."]);
+              if (e.isDirectory() && walk(path.join(dir, e.name)).some((f) => !/\.(pyc?|pyw|pyi)$/.test(f)))
+                out.push([e.name, e.name]);
+            }
+            return out;
+          }
+
+          async function buildPython() {
+            const dir = projectDir();
+            const main = projectFile();
+            const icon = await makeIcon(null);
+            const name = fileName(NAME);
+            const common = [
+              "-m",
+              "PyInstaller",
+              "--noconfirm",
+              "--clean",
+              "--log-level",
+              "WARN",
+              "--name",
+              name,
+              cfg.console ? "--console" : "--windowed",
+              "--paths",
+              dir,
+              "--workpath",
+              path.join(TEMP, "pyi"),
+              "--specpath",
+              TEMP,
+              ...(icon ? ["--icon", icon] : []),
+              ...pythonData(dir).flatMap(([from, to]) => [
+                "--add-data",
+                `${path.join(dir, from)}${path.delimiter}${to}`,
+              ]),
+            ];
+            const exe = WIN ? `${name}.exe` : name;
+            if (cfg.outputs.some((o) => o !== "portable")) {
+              const dist = fresh(path.join(TEMP, "pydist"));
+              // Data sits beside the .exe, where scripts that open "data/x.json" look.
+              await run(python(), [
+                ...common,
+                "--onedir",
+                "--contents-directory",
+                ".",
+                "--distpath",
+                dist,
+                main,
+              ]);
+              fs.rmSync(WORK, { recursive: true, force: true });
+              fs.renameSync(path.join(dist, name), WORK);
+              state.exe = exe;
+            }
+            if (wants("portable")) {
+              const dist = fresh(path.join(TEMP, "pyone"));
+              await run(python(), [...common, "--onefile", "--distpath", dist, main]);
+              state.single = path.join(dist, exe);
+              if (pythonData(dir).length)
+                note(
+                  "In the portable .exe, your data files are unpacked to a temporary folder. If the program can't find them, use the installer or the folder.",
+                );
+            }
+          }
+
+          // ---- Visual Studio and CMake -----------------------------------------------
+
+          function visualStudio() {
+            const where = path.join(
+              process.env["ProgramFiles(x86)"] || "C:/Program Files (x86)",
+              "Microsoft Visual Studio/Installer/vswhere.exe",
+            );
+            const root = output(where, ["-latest", "-products", "*", "-property", "installationPath"]);
+            return root || fail("Visual Studio was not found on the build machine.");
+          }
+
+          async function buildMsbuild() {
+            const vs = visualStudio();
+            const proj = projectFile();
+            const cpp = /\.vcxproj$/i.test(proj);
+            let solution = path.dirname(proj);
+            for (let d = solution; d.startsWith(SRC); d = path.dirname(d))
+              if (fs.readdirSync(d).some((n) => n.endsWith(".sln") || n.endsWith(".slnx"))) {
+                solution = d;
+                break;
+              }
+            const args = [];
+            if (cpp) {
+              args.push("-p:Platform=x64");
+              // Projects made with another Visual Studio ask for its compiler.
+              const base = path.join(vs, "MSBuild/Microsoft/VC");
+              const have = fs
+                .readdirSync(base)
+                .flatMap((v) => {
+                  const d = path.join(base, v, "Platforms/x64/PlatformToolsets");
+                  return fs.existsSync(d) ? fs.readdirSync(d).filter((n) => /^v\d+$/.test(n)) : [];
+                })
+                .sort();
+              const asked = fs.readFileSync(proj, "utf8").match(/<PlatformToolset>(v\d+)</)?.[1];
+              if (asked && !have.includes(asked)) {
+                note(
+                  `The project asks for compiler ${asked}, which isn't on the machine; ${have.at(-1)} was used.`,
+                );
+                args.push(`-p:PlatformToolset=${have.at(-1)}`);
+              }
+            }
+            fresh(WORK);
+            await run(path.join(vs, "MSBuild/Current/Bin/MSBuild.exe"), [
+              proj,
+              "-restore",
+              "-m",
+              "-nologo",
+              "-v:minimal",
+              "-p:RestorePackagesConfig=true",
+              "-p:Configuration=Release",
+              // A backslash before a closing quote would swallow it, so forward slashes.
+              `-p:OutDir=${WORK.replaceAll("\\", "/")}/`,
+              `-p:SolutionDir=${solution.replaceAll("\\", "/")}/`,
+              ...args,
+            ]);
+            nativeOutput(cpp ? vs : null);
+          }
+
+          async function buildCmake() {
+            const out = path.join(TEMP, "cmake");
+            const dir = projectDir();
+            await run("cmake", [
+              "-S",
+              dir,
+              "-B",
+              out,
+              ...(WIN ? ["-A", "x64"] : []),
+              "-DCMAKE_BUILD_TYPE=Release",
+            ]);
+            await run("cmake", ["--build", out, "--config", "Release", "--parallel"]);
+            fresh(WORK);
+            for (const f of walk(out)) {
+              if (/CMakeFiles|CompilerId/.test(f)) continue;
+              if (/\.(exe|dll)$/i.test(f))
+                fs.copyFileSync(path.join(out, f), path.join(WORK, path.basename(f)));
+            }
+            nativeOutput(WIN ? visualStudio() : null);
+          }
+
+          function nativeOutput(vs) {
+            for (const f of walk(WORK))
+              if (/\.(pdb|ilk|exp|lib|iobj|ipdb|xml)$/i.test(f)) fs.rmSync(path.join(WORK, f));
+            const files = walk(WORK);
+            state.exe = mainExe(WORK, true);
+            if (!files.some((f) => /\.(exe|dll)$/i.test(f)))
+              fail("The project was built, but no .exe or .dll came out of it.");
+            const alone = files.length === 1;
+            if (vs) {
+              // The C++ runtime, so it also starts on a PC that never had it installed.
+              const redist = path.join(vs, "VC/Redist/MSVC");
+              const crt = fs.existsSync(redist)
+                ? walk(redist).filter(
+                    (f) =>
+                      /[\\/]x64[\\/]Microsoft\.VC\d+\.CRT[\\/][^\\/]+\.dll$/i.test(f) &&
+                      !/onecore|debug/i.test(f),
+                  )
+                : [];
+              for (const f of crt.sort())
+                fs.copyFileSync(path.join(redist, f), path.join(WORK, path.basename(f)));
+            }
+            if (state.exe && (alone || files.every((f) => /\.(exe|config)$/i.test(f)))) {
+              state.single = path.join(WORK, state.exe);
+              if (vs)
+                note(
+                  "The portable .exe needs Microsoft's Visual C++ runtime on the PC. The other files bring it along.",
+                );
+            }
+          }
+
+          // ---- Tauri -----------------------------------------------------------------
+
+          async function installTauri() {
+            await installNode();
+            const dir = projectDir();
+            const conf = ["tauri.conf.json", "tauri.conf.json5"]
+              .map((f) => path.join(dir, "src-tauri", f))
+              .find((f) => fs.existsSync(f));
+            const text = conf ? fs.readFileSync(conf, "utf8") : fail("src-tauri/tauri.conf.json is missing.");
+            state.tauri1 = /"tauri"\s*:\s*\{/.test(text);
+            state.tauriExtras = /"(resources|externalBin)"\s*:\s*[[{]\s*"/.test(text);
+            let cli = findModule(dir, "@tauri-apps/cli/tauri.js");
+            if (!cli) {
+              const tools = fresh(path.join(TEMP, "tools"));
+              fs.writeFileSync(path.join(tools, "package.json"), '{"private":true}');
+              await runLine(`npm install @tauri-apps/cli@${state.tauri1 ? 1 : 2} --no-audit --no-fund`, {
+                cwd: tools,
+              });
+              cli =
+                findModule(tools, "@tauri-apps/cli/tauri.js") ??
+                fail("The Tauri tool could not be installed.");
+            }
+            state.tauriCli = cli;
+            save();
+          }
+
+          async function buildTauri() {
+            const dir = projectDir();
+            const target = path.join(TEMP, "cargo");
+            const bundles = [wants("installer") && "nsis", wants("msi") && "msi"].filter(Boolean);
+            // Update files need a private key that never leaves the developer.
+            const extra = state.tauri1
+              ? { tauri: { updater: { active: false } } }
+              : { bundle: { createUpdaterArtifacts: false } };
+            if (state.tauri1) extra.package = { version: semver(VERSION) };
+            else extra.version = semver(VERSION);
+            await run(
+              process.execPath,
+              [
+                state.tauriCli,
+                "build",
+                "--ci",
+                ...(bundles.length
+                  ? ["--bundles", bundles.join(",")]
+                  : state.tauri1
+                    ? ["--bundles", "none"]
+                    : ["--no-bundle"]),
+                "--config",
+                JSON.stringify(extra),
+              ],
+              { cwd: dir, env: { CARGO_TARGET_DIR: target } },
+            );
+            const release = path.join(target, "release");
+            const pick = (d, re) => {
+              const at = path.join(release, "bundle", d);
+              const f = fs.existsSync(at) && fs.readdirSync(at).find((n) => re.test(n));
+              return f ? path.join(at, f) : null;
+            };
+            const setup = wants("installer") && pick("nsis", /-setup\.exe$/i);
+            const msi = wants("msi") && pick("msi", /\.msi$/i);
+            if (setup) fs.copyFileSync(setup, path.join(MADE, finalName("installer")));
+            if (msi) fs.copyFileSync(msi, path.join(MADE, finalName("msi")));
+            const exe = fs.readdirSync(release).filter((n) => n.endsWith(".exe"))[0];
+            if (!exe) fail("Tauri finished, but no .exe came out of it.");
+            fresh(WORK);
+            fs.copyFileSync(path.join(release, exe), path.join(WORK, exe));
+            if (exists(release, "WebView2Loader.dll"))
+              fs.copyFileSync(
+                path.join(release, "WebView2Loader.dll"),
+                path.join(WORK, "WebView2Loader.dll"),
+              );
+            state.exe = exe;
+            if (state.tauriExtras) {
+              note("This project ships extra files, so only the installer and the MSI hold everything.");
+              state.noFolder = true;
+            } else state.single = path.join(WORK, exe);
+          }
+
+          // ---- packaging -------------------------------------------------------------
+
+          /** The program's own .exe among helpers, biggest first when nothing else decides. */
+          export function mainExe(dir, top = false) {
+            const list = walk(dir)
+              .filter((f) => /\.exe$/i.test(f) && !(top && f.includes(path.sep)))
+              .filter(
+                (f) => !/(^|[\\/])(createdump|unins\d+|elevate|vc_redist.*|crashpad_handler)\.exe$/i.test(f),
+              )
+              .sort(
+                (a, b) =>
+                  a.split(path.sep).length - b.split(path.sep).length ||
+                  fs.statSync(path.join(dir, b)).size - fs.statSync(path.join(dir, a)).size,
+              );
+            const best = list[0] ?? null;
+            return best && !top ? path.join(dir, best) : best;
+          }
+
+          const innoText = (s) => String(s).replaceAll("{", "{{").replaceAll('"', '""');
+          export function innoScript({ name, id, version, exe, folder, out, base, icon }) {
+            const n = innoText(name);
+            return `[Setup]
+          AppId=${innoText(id)}
+          AppName=${n}
+          AppVersion=${version}
+          AppVerName=${n} ${version}
+          AppPublisher=${n}
+          DefaultDirName={autopf}\\${n}
+          DisableProgramGroupPage=yes
+          PrivilegesRequired=lowest
+          PrivilegesRequiredOverridesAllowed=dialog
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          OutputDir=${out}
+          OutputBaseFilename=${base}
+          ${icon ? `SetupIconFile=${icon}\n` : ""}UninstallDisplayIcon={app}\\${innoText(exe)}
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+
+          [Tasks]
+          Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
+
+          [Files]
+          Source: "${folder}\\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{autoprograms}\\${n}"; Filename: "{app}\\${innoText(exe)}"; WorkingDir: "{app}"
+          Name: "{autodesktop}\\${n}"; Filename: "{app}\\${innoText(exe)}"; WorkingDir: "{app}"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\\${innoText(exe)}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,${n}}"; Flags: nowait postinstall skipifsilent shellexec
+          `;
+          }
+
+          const xmlText = (s) =>
+            String(s).replace(
+              /[&<>"']/g,
+              (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[c],
+            );
+          /** A WiX 3 description of an MSI that installs a folder and adds a Start menu entry. */
+          export function wixSource({ name, id, version, exe, folder, icon }) {
+            const x = xmlText;
+            const key = (kind, rel) => `${kind}${createHash("sha1").update(rel).digest("hex").slice(0, 24)}`;
+            const components = [];
+            const tree = (dir, rel, pad) => {
+              let s = "";
+              for (const e of fs
+                .readdirSync(dir, { withFileTypes: true })
+                .sort((a, b) => (a.name < b.name ? -1 : 1))) {
+                const r = rel ? `${rel}/${e.name}` : e.name;
+                const full = path.join(dir, e.name);
+                if (e.isDirectory()) {
+                  const inner = tree(full, r, `${pad}  `);
+                  if (inner)
+                    s += `${pad}<Directory Id="${key("d", r)}" Name="${x(e.name)}">\n${inner}${pad}</Directory>\n`;
+                } else if (e.isFile()) {
+                  const c = key("c", r);
+                  components.push(c);
+                  const shortcut =
+                    r === exe
+                      ? `<Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="${x(name)}" WorkingDirectory="INSTALLFOLDER" Icon="app.exe" IconIndex="0" Advertise="yes" />`
+                      : "";
+                  s += `${pad}<Component Id="${c}" Guid="${stableGuid(`${id}/${r}`)}" Win64="yes"><File Id="${key("f", r)}" Source="${x(full)}" KeyPath="yes">${shortcut}</File></Component>\n`;
+                }
+              }
+              return s;
+            };
+            const files = tree(folder, "", "          ");
+            return `<?xml version="1.0" encoding="utf-8"?>
+          <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+            <Product Id="*" Name="${x(name)}" Language="1033" Codepage="65001" Version="${msiVersion(version)}" Manufacturer="${x(name)}" UpgradeCode="${stableGuid(id)}">
+              <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" />
+              <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version is already installed." />
+              <MediaTemplate EmbedCab="yes" />
+              <Icon Id="app.exe" SourceFile="${x(icon ?? path.join(folder, exe))}" />
+              <Property Id="ARPPRODUCTICON" Value="app.exe" />
+              <Directory Id="TARGETDIR" Name="SourceDir">
+                <Directory Id="ProgramMenuFolder" />
+                <Directory Id="ProgramFiles64Folder">
+                  <Directory Id="INSTALLFOLDER" Name="${x(name)}">
+          ${files}        </Directory>
+                </Directory>
+              </Directory>
+              <Feature Id="Main" Level="1">
+          ${components.map((c) => `      <ComponentRef Id="${c}" />`).join("\n")}
+              </Feature>
+            </Product>
+          </Wix>
+          `;
+          }
+
+          /** Installer, MSI and zip from a finished program folder. */
+          async function packageFolder() {
+            const left = cfg.outputs.filter((o) => !exists(MADE, finalName(o)));
+            if (left.includes("portable")) {
+              if (state.single) fs.copyFileSync(state.single, path.join(MADE, finalName("portable")));
+              else
+                note(
+                  "A single portable .exe isn't possible for this project, because it needs files beside it. Use the folder or the installer.",
+                );
+            }
+            if (state.noFolder || !fs.existsSync(WORK)) return;
+            const icon = fs.existsSync(path.join(TEMP, "app.ico")) ? path.join(TEMP, "app.ico") : null;
+            const about = { name: NAME, id: ID, version: VERSION, exe: state.exe, folder: WORK, icon };
+            if (left.includes("zip")) {
+              // One folder inside, so unzipping doesn't scatter files.
+              const named = path.join(TEMP, "zip", fileName(NAME));
+              fresh(path.dirname(named));
+              fs.cpSync(WORK, named, { recursive: true });
+              const file = path.join(MADE, finalName("zip"));
+              if (WIN) await run("7z", ["a", "-tzip", "-mx=7", "-bso0", file, named], { cwd: TEMP });
+              else await run("zip", ["-qr", file, path.basename(named)], { cwd: path.dirname(named) });
+            }
+            if (!state.exe) return;
+            if (left.includes("installer")) {
+              const iss = path.join(TEMP, "setup.iss");
+              const base = path.parse(finalName("installer")).name;
+              fs.writeFileSync(iss, `\uFEFF${innoScript({ ...about, out: MADE, base })}`);
+              const iscc = [process.env["ProgramFiles(x86)"], process.env.ProgramFiles]
+                .map((d) => d && path.join(d, "Inno Setup 6/ISCC.exe"))
+                .find((f) => f && fs.existsSync(f));
+              await run(iscc ?? "iscc", ["/Qp", iss], { cwd: TEMP });
+            }
+            if (left.includes("msi")) {
+              const wxs = path.join(TEMP, "app.wxs");
+              fs.writeFileSync(wxs, wixSource(about));
+              const msi = path.join(MADE, finalName("msi"));
+              if (WIN) {
+                const bin = process.env.WIX
+                  ? path.join(process.env.WIX, "bin")
+                  : "C:/Program Files (x86)/WiX Toolset v3.14/bin";
+                const obj = path.join(TEMP, "app.wixobj");
+                await run(path.join(bin, "candle.exe"), ["-nologo", "-arch", "x64", "-out", obj, wxs], {
+                  cwd: TEMP,
+                });
+                // -sval: the extra validation needs a service that build machines may lack.
+                await run(path.join(bin, "light.exe"), ["-nologo", "-sval", "-spdb", "-out", msi, obj], {
+                  cwd: TEMP,
+                });
+              } else await run("wixl", ["-a", "x64", "-o", msi, wxs], { cwd: TEMP });
+            }
+          }
+
+          // ---- check -----------------------------------------------------------------
+
+          /** Says what is wrong with a finished file, or null. Reads the file itself, not its name. */
+          export function fileProblem(file, kind) {
+            const size = fs.statSync(file).size;
+            const fd = fs.openSync(file, "r");
+            const at = (pos, len) => {
+              const b = Buffer.alloc(len);
+              fs.readSync(fd, b, 0, len, pos);
+              return b;
+            };
+            try {
+              if (size < 4096) return "it is almost empty";
+              const head = at(0, 64);
+              if (kind === "msi") return head.readUInt32BE(0) === 0xd0cf11e0 ? null : "it isn't a real MSI";
+              if (kind === "zip")
+                return head.toString("latin1", 0, 2) === "PK" ? null : "it isn't a real zip";
+              const pe = head.toString("latin1", 0, 2) === "MZ" ? head.readUInt32LE(60) : 0;
+              return pe && at(pe, 4).toString("latin1") === "PE\0\0"
+                ? null
+                : "it isn't a real Windows program";
+            } finally {
+              fs.closeSync(fd);
+            }
+          }
+
+          /** Starts the program for a few seconds. Closing with an error is worth telling. */
+          async function tryOpen() {
+            const exe = state.opens ?? (state.exe && !state.noFolder ? path.join(WORK, state.exe) : null);
+            if (!WIN || !exe || !fs.existsSync(exe)) return;
+            log(`Starting ${path.basename(exe)} for 15 seconds`);
+            const result = await new Promise((resolve) => {
+              const p = spawn(exe, [], { cwd: path.dirname(exe), stdio: "ignore" });
+              const timer = setTimeout(() => {
+                spawnSync("taskkill", ["/pid", String(p.pid), "/t", "/f"], { stdio: "ignore" });
+                resolve("open");
+              }, 15_000);
+              p.on("error", (e) => (clearTimeout(timer), resolve(e.message)));
+              p.on("exit", (code) => (clearTimeout(timer), resolve(code)));
+            });
+            if (result === "open") note("Started on a Windows machine and stayed open for 15 seconds.");
+            else if (result === 0) note("Started on a Windows machine and ended normally.");
+            else
+              note(
+                `Started on a Windows machine, but it closed by itself (${typeof result === "number" ? `code ${result >>> 0 > 255 ? `0x${(result >>> 0).toString(16)}` : result}` : result}). It may need something that machine doesn't have, or it may fail on your PC too.`,
+              );
+          }
+
+          async function check() {
+            const files = [];
+            for (const o of cfg.outputs) {
+              const f = path.join(MADE, finalName(o));
+              if (!fs.existsSync(f)) continue;
+              const bad = fileProblem(f, o);
+              if (bad) fail(`${finalName(o)} was made, but ${bad}.`);
+              files.push({
+                output: o,
+                name: finalName(o),
+                size: fs.statSync(f).size,
+                sha256: createHash("sha256").update(fs.readFileSync(f)).digest("hex"),
+              });
+            }
+            if (!files.length)
+              fail(`None of the files you asked for could be made. ${state.notes.at(-1) ?? ""}`.trim());
+            await tryOpen().catch((e) => log(`The start check did not run: ${e.message}`));
+            fs.writeFileSync(
+              path.join(TEMP, "pc-report.json"),
+              JSON.stringify({ files, notes: state.notes }, null, 2),
+            );
+            if (process.env.GITHUB_OUTPUT)
+              fs.appendFileSync(
+                process.env.GITHUB_OUTPUT,
+                files.map((f) => `${f.output}=${path.join(MADE, f.name)}\n`).join(""),
+              );
+            for (const f of files) log(`${f.name}  ${(f.size / 1048576).toFixed(1)} MB  sha256 ${f.sha256}`);
+          }
+
+          // ---- steps -----------------------------------------------------------------
+
+          const nothing = async () => log("Nothing to do for this kind of project.");
+          const STEPS = {
+            fetch: () => fetchSource(),
+            install: () =>
+              ({ electron: installNode, web: installNode, tauri: installTauri, python: installPython })[
+                cfg.kind
+              ]?.() ?? nothing(),
+            build: () =>
+              ({
+                electron: buildElectron,
+                web: buildWeb,
+                tauri: buildTauri,
+                dotnet: buildDotnet,
+                python: buildPython,
+                msbuild: buildMsbuild,
+                cmake: buildCmake,
+              })[cfg.kind](),
+            package: () => (state.electron ? packageElectron() : packageFolder()),
+            check,
+          };
+
+          if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+            const step = STEPS[process.argv[2]];
+            try {
+              if (!step) fail(`Unknown step ${process.argv[2]}`);
+              await step();
+              save();
+            } catch (e) {
+              // The app shows this line as the reason.
+              const why =
+                e instanceof BuildError
+                  ? e.message
+                  : (e?.stack ?? String(e)).split("\n").slice(0, 2).join(" ");
+              console.log(`\nPC_BUILD_FAILED: ${why.replace(/\s+/g, " ")}`);
+              process.exit(1);
+            }
+          }
+          APKFORGE_BUILDER
+          cat > "$RUNNER_TEMP/shell-main.cjs" <<'APKFORGE_SHELL'
+          // The window APKForge puts around a web app. The files are served from
+          // http://localhost, not file://, because sign-in pages, embedded video players
+          // and saved data need a real web address that stays the same.
+          const { app, BrowserWindow, Menu, dialog, session, shell } = require("electron");
+          const http = require("node:http");
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const config = require("./app.config.json");
+
+          const ROOT = path.join(__dirname, "app");
+          const TYPES = {
+            ".html": "text/html; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8",
+            ".mjs": "text/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".json": "application/json",
+            ".webmanifest": "application/manifest+json",
+            ".wasm": "application/wasm",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+            ".webp": "image/webp",
+            ".avif": "image/avif",
+            ".ico": "image/x-icon",
+            ".woff": "font/woff",
+            ".woff2": "font/woff2",
+            ".ttf": "font/ttf",
+            ".mp3": "audio/mpeg",
+            ".mp4": "video/mp4",
+            ".webm": "video/webm",
+            ".txt": "text/plain; charset=utf-8",
+          };
+          let win;
+
+          function answer(port, req, res) {
+            // Only this window may read the files, not other websites pointing here.
+            if (req.headers.host !== `localhost:${port}`) return res.writeHead(403).end();
+            let name;
+            try {
+              name = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
+            } catch {
+              return res.writeHead(400).end();
+            }
+            let file = path.join(ROOT, name);
+            if (file !== ROOT && !file.startsWith(ROOT + path.sep)) return res.writeHead(403).end();
+            const isFile = (f) => fs.statSync(f, { throwIfNoEntry: false })?.isFile();
+            if (!isFile(file)) {
+              const found = [path.join(file, "index.html"), `${file}.html`].find(isFile);
+              // An address inside the app, like /settings, is handled by the app itself.
+              if (!found && path.extname(name)) return res.writeHead(404).end();
+              file = found || path.join(ROOT, "index.html");
+            }
+            const size = fs.statSync(file).size;
+            const head = {
+              "content-type": TYPES[path.extname(file).toLowerCase()] || "application/octet-stream",
+              "cache-control": "no-cache",
+              "accept-ranges": "bytes",
+            };
+            const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
+            if (range && size && (range[1] || range[2])) {
+              const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+              const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+              if (start > end) return res.writeHead(416, { "content-range": `bytes */${size}` }).end();
+              res.writeHead(206, {
+                ...head,
+                "content-range": `bytes ${start}-${end}/${size}`,
+                "content-length": end - start + 1,
+              });
+              return fs.createReadStream(file, { start, end }).pipe(res);
+            }
+            res.writeHead(200, { ...head, "content-length": size });
+            fs.createReadStream(file).pipe(res);
+          }
+
+          function listen(port, tries) {
+            return new Promise((resolve, reject) => {
+              const server = http.createServer((req, res) => answer(port, req, res));
+              server.once("error", (e) =>
+                e.code === "EADDRINUSE" && tries > 0
+                  ? listen(port + 1, tries - 1).then(resolve, reject)
+                  : reject(e),
+              );
+              server.listen(port, "127.0.0.1", () => resolve(port));
+            });
+          }
+
+          function menu() {
+            const page = () => win.webContents;
+            return Menu.buildFromTemplate([
+              {
+                label: "Page",
+                submenu: [
+                  {
+                    label: "Back",
+                    accelerator: "Alt+Left",
+                    click: () => page().navigationHistory.goBack(),
+                  },
+                  { role: "reload" },
+                  { type: "separator" },
+                  { role: "zoomIn" },
+                  { role: "zoomOut" },
+                  { role: "resetZoom" },
+                  { role: "togglefullscreen" },
+                  { type: "separator" },
+                  { role: "toggleDevTools" },
+                  { role: "quit" },
+                ],
+              },
+              { role: "editMenu" },
+            ]);
+          }
+
+          if (!app.requestSingleInstanceLock()) app.quit();
+          else {
+            app.commandLine.appendSwitch("host-resolver-rules", "MAP localhost 127.0.0.1");
+            app.on("second-instance", () => {
+              if (!win) return;
+              if (win.isMinimized()) win.restore();
+              win.focus();
+            });
+            app.whenReady().then(async () => {
+              let port;
+              try {
+                port = await listen(config.port, 5);
+              } catch (e) {
+                dialog.showErrorBox(config.name, `The app could not start: ${e.message}`);
+                return app.quit();
+              }
+              const home = `http://localhost:${port}`;
+              const mine = (url) => {
+                try {
+                  return new URL(url).origin === home;
+                } catch {
+                  return false;
+                }
+              };
+              // Camera, microphone, location and so on: for the app's own pages only.
+              session.defaultSession.setPermissionRequestHandler((_wc, _what, done, details) =>
+                done(mine(details.requestingUrl)),
+              );
+              win = new BrowserWindow({
+                width: 1200,
+                height: 800,
+                minWidth: 360,
+                minHeight: 480,
+                title: config.name,
+                autoHideMenuBar: true,
+                webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+              });
+              Menu.setApplicationMenu(menu());
+              // Links that open a new tab go to the normal browser. Sign-in pages that
+              // replace the page stay here, so they can come back to the app.
+              win.webContents.setWindowOpenHandler(({ url }) => {
+                if (mine(url) || url === "about:blank") return { action: "allow" };
+                if (/^(https?|mailto|tel):/i.test(url)) void shell.openExternal(url);
+                return { action: "deny" };
+              });
+              await win.loadURL(home).catch(() => {});
+            });
+            app.on("window-all-closed", () => app.quit());
+          }
+          APKFORGE_SHELL
+      - name: Get the project
+        id: project
+        shell: bash
+        run: node "$RUNNER_TEMP/builder.mjs" fetch
+
+      - uses: actions/setup-node@v5
+        if: steps.project.outputs.node == 'true'
+        with:
+          node-version: ${{ inputs.node_version }}
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        if: steps.project.outputs.python == 'true'
+        with:
+          python-version: ${{ steps.project.outputs.python_version }}
+      - uses: actions/setup-dotnet@v5
+        if: steps.project.outputs.global_json != ''
+        with:
+          global-json-file: ${{ steps.project.outputs.global_json }}
+      - name: Install packages
+        shell: bash
+        run: node "$RUNNER_TEMP/builder.mjs" install
+
+      - name: Build the program
+        shell: bash
+        run: node "$RUNNER_TEMP/builder.mjs" build
+
+      - name: Make the Windows files
+        shell: bash
+        run: node "$RUNNER_TEMP/builder.mjs" package
+
+      - name: Check the files and start the program
+        id: check
+        shell: bash
+        run: node "$RUNNER_TEMP/builder.mjs" check
+
+      - name: Keep the installer
+        if: steps.check.outputs.installer != ''
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.check.outputs.installer }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - name: Keep the portable
+        if: steps.check.outputs.portable != ''
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.check.outputs.portable }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - name: Keep the msi
+        if: steps.check.outputs.msi != ''
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.check.outputs.msi }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - name: Keep the zip
+        if: steps.check.outputs.zip != ''
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.check.outputs.zip }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+      - name: Keep the report
+        uses: actions/upload-artifact@v7
+        with:
+          name: pc-report-${{ inputs.build_id }}
+          path: ${{ runner.temp }}/pc-report.json
+          if-no-files-found: ignore
+          retention-days: 30
