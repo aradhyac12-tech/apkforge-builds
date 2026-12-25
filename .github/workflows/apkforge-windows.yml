@@ -189,19 +189,30 @@ jobs:
 
           // ---- fetch -----------------------------------------------------------------
 
+          /** A busy server is asked again; a wrong or expired link is not. */
+          export async function download(url, wait = 3000) {
+            for (let i = 1; ; i++) {
+              const res = await fetch(url).catch((e) => ({ ok: false, status: e.message }));
+              if (res.ok || i === 4 || (res.status >= 400 && res.status < 500 && res.status !== 429))
+                return res;
+              log(`Download failed (${res.status}), trying again`);
+              await new Promise((done) => setTimeout(done, wait * i));
+            }
+          }
+
           async function fetchSource() {
             fresh(SRC);
             fresh(MADE);
             if (!cfg.kind) fail("The build has no project to work on.");
             const zip = path.join(TEMP, "source.zip");
-            const res = await fetch(inputs.source_url);
+            const res = await download(inputs.source_url);
             if (!res.ok) fail(`The project could not be downloaded (${res.status}). Start the build again.`);
             fs.writeFileSync(zip, Buffer.from(await res.arrayBuffer()));
             if (WIN) await run("7z", ["x", "-y", "-bso0", `-o${SRC}`, zip], { cwd: TEMP });
             else await run("unzip", ["-q", "-o", zip, "-d", SRC], { cwd: TEMP });
             if (inputs.logo_url) {
-              const logo = await fetch(inputs.logo_url).catch(() => null);
-              if (logo?.ok)
+              const logo = await download(inputs.logo_url);
+              if (logo.ok)
                 fs.writeFileSync(path.join(TEMP, "logo.png"), Buffer.from(await logo.arrayBuffer()));
               else note("Your icon could not be downloaded, so the program keeps its own.");
             }
