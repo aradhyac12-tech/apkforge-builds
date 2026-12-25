@@ -1,1 +1,1 @@
-[{"id":51700937468,"name":"test-libs-r5"},{"id":51700932160,"name":"test-cmake-r5"},{"id":51700929577,"name":"test-cppdll-r5"},{"id":51700926997,"name":"test-cpp-r5"},{"id":51700921631,"name":"test-python-r5"},{"id":51700919138,"name":"test-netfx-r5"},{"id":51700916495,"name":"test-console-r5"},{"id":51700913986,"name":"test-forms-r5"}]
+[{"id":51700934859,"name":"test-tauri-r5"},{"id":51700924254,"name":"test-pywin-r5"},{"id":51700910914,"name":"test-electron2-r5"},{"id":51700908155,"name":"test-electron-r5"},{"id":51700905579,"name":"test-web-r5"}]
