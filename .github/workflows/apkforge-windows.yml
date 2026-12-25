@@ -1162,7 +1162,12 @@ jobs:
             const files = [];
             for (const o of cfg.outputs) {
               const f = path.join(MADE, finalName(o));
-              if (!fs.existsSync(f)) continue;
+              if (!fs.existsSync(f)) {
+                const told =
+                  (o === "zip" && state.noFolder) || state.notes.some((n) => n.startsWith(`A single ${o}`));
+                if (!told) note(`The ${o} file could not be made.`);
+                continue;
+              }
               const bad = fileProblem(f, o);
               if (bad) fail(`${finalName(o)} was made, but ${bad}.`);
               files.push({
