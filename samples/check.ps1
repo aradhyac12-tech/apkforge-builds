@@ -22,7 +22,7 @@ function Try-Open($exe, $label) {
   }
   if ($titles) { Say "ok $label window $($titles -join ', ')" }
   elseif ($p.HasExited -and $p.ExitCode -eq 0) { Say "ok $label ended with 0" }
-  elseif (-not $p.HasExited) { Say "ok? $label still running, no window title" }
+  elseif (-not $p.HasExited) { Say "ok? $label still running, no window title: $($p.ProcessName) path $($p.Path); new: $((Get-Process | Where-Object { $_.Id -notin $before } | ForEach-Object ProcessName) -join ', ')" }
   else { Say "FAIL $label exit $($p.ExitCode)"; $script:bad++ }
   Get-Process | Where-Object { $_.Id -notin $before -and $_.Path -and ($_.Path -like "*T-*" -or $_.Path -like "*T *" -or $_.Path -like "*Mes*" -or $_.Id -eq $p.Id) } | Stop-Process -Force -ErrorAction SilentlyContinue
   Start-Sleep 2
