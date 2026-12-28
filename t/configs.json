@@ -1,0 +1,52 @@
+{
+ "net8": {
+  "kind": "dotnet",
+  "path": ".",
+  "file": "Sample.csproj",
+  "outputs": [
+   "installer",
+   "portable"
+  ],
+  "version": "1.0.0"
+ },
+ "net48": {
+  "kind": "dotnet",
+  "path": ".",
+  "file": "Sample.csproj",
+  "outputs": [
+   "installer",
+   "portable"
+  ],
+  "version": "1.0.0"
+ },
+ "python": {
+  "kind": "python",
+  "path": ".",
+  "file": "main.py",
+  "console": false,
+  "outputs": [
+   "installer",
+   "portable"
+  ],
+  "version": "1.0.0"
+ },
+ "electron": {
+  "kind": "electron",
+  "path": ".",
+  "outputs": [
+   "installer",
+   "portable"
+  ],
+  "version": "1.0.0"
+ },
+ "web": {
+  "kind": "web",
+  "path": ".",
+  "outputs": [
+   "installer",
+   "portable"
+  ],
+  "version": "1.4.0",
+  "webDir": "public"
+ }
+}
