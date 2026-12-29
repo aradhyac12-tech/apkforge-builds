@@ -18,6 +18,7 @@ on:
       install_command: { description: "Install command decided by APKForge preflight", required: false, default: "" }
       build_command: { description: "Web build command decided by APKForge preflight", required: false, default: "" }
       signing_slot: { description: "APKForge keystore slot: picks this build's own signing secrets", required: false, default: "" }
+      update_url: { description: "Address the app asks for newer builds (empty: no one-tap updates)", required: false, default: "" }
 
 jobs:
   build:
@@ -36,10 +37,11 @@ jobs:
       - name: Hide private links from this log
         shell: bash
         run: |
-          for k in source_url apk_url logo_url screenshot_urls run_token diagnostic_token commands_b64; do
+          for k in source_url apk_url logo_url screenshot_urls run_token diagnostic_token update_url upload_urls commands_b64; do
             jq -r --arg k "$k" '.inputs[$k] // empty | (fromjson? // .) | if type == "object" then .[] else . end | tostring | select(. != "") | "::add-mask::" + .' "$GITHUB_EVENT_PATH"
           done
           echo "DIAGNOSTIC_TOKEN=$(jq -r '.inputs.diagnostic_token // empty' "$GITHUB_EVENT_PATH")" >> "$GITHUB_ENV"
+          echo "UPDATE_URL=$(jq -r '.inputs.update_url // empty' "$GITHUB_EVENT_PATH")" >> "$GITHUB_ENV"
 
       - name: Setup Node
         uses: actions/setup-node@v5
@@ -665,6 +667,17 @@ jobs:
             ls -la | tee -a "$REPORT"
             echo "::error::No web build output containing index.html was produced. Check the build script and web output directory."
             exit 1
+          fi
+          # A plain site with index.html at the top of the zip: Capacitor refuses
+          # the project folder itself, so the site gets a folder of its own. With a
+          # build script, that index.html is source code and not the finished app.
+          if [ "$RESOLVED" = "." ] && ! node -e "process.exit((require('./package.json').scripts||{}).build?0:1)" 2>/dev/null; then
+            rm -rf /tmp/apkforge-site; mkdir -p /tmp/apkforge-site
+            tar -cf - --exclude='./.*' --exclude=./node_modules --exclude=./android --exclude=./ios \
+              --exclude='./package*.json' --exclude='./capacitor.config.*' --exclude='./*.lock*' \
+              --exclude='./android-*.txt' --exclude=./native-manifest.json . | tar -xf - -C /tmp/apkforge-site
+            rm -rf apkforge-site; mv /tmp/apkforge-site apkforge-site
+            RESOLVED="apkforge-site"
           fi
           log "[web] Web directory: $RESOLVED"
           # The build output must be real: non-empty, with JS/CSS assets, and
@@ -2736,8 +2749,14 @@ jobs:
           process.exit(0);
           CHECKEOF
 
+          # Only the app's own code counts. APKForge's reports in this folder say
+          # "oauth" themselves, so every app without a sign-in used to fail here;
+          # documents and lockfiles only mention it.
           OAUTH_SIGNAL=""
-          grep -rIlqE --exclude-dir=node_modules --exclude-dir=android --exclude-dir=ios "@supabase/supabase-js|firebase/auth|@auth0/|@clerk/|signInWithOAuth|oauth" . 2>/dev/null && OAUTH_SIGNAL=1
+          grep -rIlqE --exclude-dir=node_modules --exclude-dir=android --exclude-dir=ios \
+            --exclude='android-*.txt' --exclude=native-manifest.json --exclude='*.md' \
+            --exclude=package-lock.json --exclude=yarn.lock --exclude=pnpm-lock.yaml --exclude=bun.lock \
+            "@supabase/supabase-js|firebase/auth|@auth0/|@clerk/|signInWithOAuth|oauth" . 2>/dev/null && OAUTH_SIGNAL=1
 
           if [ -n "$OAUTH_SIGNAL" ]; then
             check "@capacitor/browser registered in Gradle" "$(has '@capacitor/browser' "$SETTINGS")" fatal
@@ -3202,6 +3221,733 @@ jobs:
           log "[signing-config] Explicit release signingConfig attached in $GRADLE_FILE"
           echo "SIGNING_CONFIG_ATTACHED: yes" | tee -a "$REPORT_S"
 
+      - name: Prepare one-tap updates
+        if: inputs.update_url != ''
+        run: |
+          mkdir -p "$RUNNER_TEMP/apkforge-updates"
+          cat > "$RUNNER_TEMP/apkforge-updates/inject.py" <<'APKFORGE_INJECT_PY'
+          """Adds one-tap updates to an Android app module, and takes them out again.
+
+              inject.py add <module>       before the APK is built; UPDATE_URL is the address to ask
+              inject.py remove <module>    before the AAB is built: Google Play doesn't allow this
+
+          Only the main manifest and one new Java package change. If the project isn't laid
+          out as expected, it says why and leaves everything as it was: a build never fails
+          because of updates.
+          """
+          import os, re, shutil, sys
+          from xml.sax.saxutils import quoteattr
+
+          HERE = os.path.dirname(os.path.abspath(__file__))
+          PACKAGE = os.path.join("app", "apkforge", "updates")
+          PERMISSIONS = ["INTERNET", "REQUEST_INSTALL_PACKAGES", "UPDATE_PACKAGES_WITHOUT_USER_ACTION"]
+          PARTS = """
+                  <meta-data android:name="app.apkforge.updates.url" android:value=%s />
+                  <provider
+                      android:name="app.apkforge.updates.Updates"
+                      android:authorities="${applicationId}.apkforge.updates"
+                      android:exported="false" />
+                  <receiver
+                      android:name="app.apkforge.updates.UpdatesReceiver"
+                      android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                      </intent-filter>
+                  </receiver>
+              """
+
+
+          def edited(xml, url):
+              # Comments are blanked, not removed, so positions stay the same.
+              seen = re.sub(r"<!--.*?-->", lambda m: " " * len(m.group()), xml, flags=re.S)
+              top = re.search(r"<manifest\b[^>]*>", seen)
+              end = seen.rfind("</application>")
+              if not top or end < top.end():
+                  raise ValueError("the manifest has no <application> block to add to")
+              if "app.apkforge.updates" in seen:
+                  raise ValueError("the project already has them")
+              missing = [
+                  '\n    <uses-permission android:name="android.permission.%s" />' % p
+                  for p in PERMISSIONS
+                  if not re.search(r"<uses-permission\b[^>]*[\"']android\.permission\.%s[\"']" % p, seen)
+              ]
+              return xml[: top.end()] + "".join(missing) + xml[top.end() : end] + PARTS % quoteattr(url) + xml[end:]
+
+
+          def main():
+              what, module = sys.argv[1:3]
+              manifest = os.path.join(module, "src", "main", "AndroidManifest.xml")
+              java = os.path.join(module, "src", "main", "java")
+              kept = os.path.join(HERE, "AndroidManifest.before.xml")
+              if what == "remove":
+                  if os.path.exists(kept):
+                      shutil.move(kept, manifest)
+                      shutil.rmtree(os.path.join(java, PACKAGE), ignore_errors=True)
+                  return
+              try:
+                  with open(manifest, encoding="utf-8", newline="") as f:
+                      before = f.read()
+                  after = edited(before, os.environ["UPDATE_URL"])
+                  shutil.copy(manifest, kept)
+                  os.makedirs(os.path.join(java, PACKAGE), exist_ok=True)
+                  for name in ("Updates.java", "UpdatesReceiver.java"):
+                      shutil.copy(os.path.join(HERE, name), os.path.join(java, PACKAGE, name))
+                  with open(manifest, "w", encoding="utf-8", newline="") as f:
+                      f.write(after)
+              except FileNotFoundError:
+                  sys.exit("One-tap updates were left out: there is no %s." % manifest)
+              except (OSError, ValueError) as e:
+                  sys.exit("One-tap updates were left out: %s." % e)
+
+
+          main()
+          APKFORGE_INJECT_PY
+          cat > "$RUNNER_TEMP/apkforge-updates/Updates.java" <<'APKFORGE_UPDATES_JAVA'
+          package app.apkforge.updates;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.Application;
+          import android.app.KeyguardManager;
+          import android.app.PendingIntent;
+          import android.content.ComponentName;
+          import android.content.ContentProvider;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.DialogInterface;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageInstaller;
+          import android.content.pm.PackageManager;
+          import android.content.res.Configuration;
+          import android.content.res.TypedArray;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.text.format.DateFormat;
+          import android.text.format.Formatter;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.Date;
+
+          import org.json.JSONObject;
+
+          /**
+           * One-tap updates, added by APKForge while it built this app.
+           *
+           * It is a content provider only because Android starts those together with the
+           * app, so the app's own code needs no change. When a screen of the app opens, it
+           * asks APKForge whether there is a newer build of this app, offers it, and hands
+           * the APK to Android's installer. Android itself checks that the update has the
+           * same app id and signing key.
+           *
+           * Uses only the Android framework and Java 8, so it compiles in any project.
+           * Nothing here may ever crash the app it was added to.
+           */
+          public final class Updates extends ContentProvider
+                  implements Application.ActivityLifecycleCallbacks {
+              static final String STATUS = "app.apkforge.updates.STATUS";
+              static final String PREFS = "apkforge_updates";
+              private static final long CHECK_EVERY = 60_000L;
+              private static final long LATER = 4 * 60 * 60_000L;
+              /** Android can close the app when the user allows installs; go on after that. */
+              static final long CONTINUE_WITHIN = 10 * 60_000L;
+              /** An app often opens on a splash screen that is gone a moment later. */
+              private static final long SETTLE = 1200L;
+
+              private static final int IDLE = 0;
+              private static final int OFFER = 1;
+              private static final int NEEDS_PERMISSION = 2;
+              private static final int DOWNLOADING = 3;
+              private static final int INSTALLING = 4;
+              private static final int FAILED = 5;
+
+              static Updates self;
+
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private Context app;
+              private String address;
+              private Activity current;
+              private AlertDialog dialog;
+              private Activity dialogOwner;
+              private long lastCheck;
+              private volatile boolean stopped;
+
+              private int state = IDLE;
+              private String problem;
+              /** Android refused this build; asking again at once would only repeat it. */
+              private boolean refused;
+              private String buildId;
+              private String fileUrl;
+              private long bytes;
+              private long builtAt;
+              private String version;
+              private String changes;
+
+              // ---- start ---------------------------------------------------------------
+
+              @Override
+              public boolean onCreate() {
+                  try {
+                      Context c = getContext();
+                      if (c == null || Build.VERSION.SDK_INT < 21) return true;
+                      Context a = c.getApplicationContext();
+                      app = a != null ? a : c;
+                      Bundle data = app.getPackageManager()
+                              .getApplicationInfo(app.getPackageName(), PackageManager.GET_META_DATA).metaData;
+                      address = data == null ? null : data.getString("app.apkforge.updates.url");
+                      if (address == null || !address.startsWith("https://")) return true;
+                      if (!(app instanceof Application)) return true;
+                      self = this;
+                      ((Application) app).registerActivityLifecycleCallbacks(this);
+                  } catch (Throwable ignored) {
+                      // The app works the same without updates.
+                  }
+                  return true;
+              }
+
+              private SharedPreferences prefs() {
+                  return app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              // ---- which screen is open ------------------------------------------------
+
+              @Override
+              public void onActivityResumed(Activity a) {
+                  current = a;
+                  main.postDelayed(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              settled();
+                          } catch (Throwable ignored) {
+                              // Never the app's problem.
+                          }
+                      }
+                  }, SETTLE);
+              }
+
+              private void settled() {
+                  if (current == null) return;
+                  if (state == NEEDS_PERMISSION) {
+                      // Back from Android's settings, with or without the permission.
+                      if (mayInstall()) download();
+                      else setState(OFFER);
+                      return;
+                  }
+                  if (state != IDLE) {
+                      show();
+                      return;
+                  }
+                  long now = System.currentTimeMillis();
+                  if (Math.abs(now - lastCheck) < CHECK_EVERY) return;
+                  lastCheck = now;
+                  new Thread("apkforge-updates") {
+                      @Override
+                      public void run() {
+                          check();
+                      }
+                  }.start();
+              }
+
+              @Override
+              public void onActivityPaused(Activity a) {
+                  if (current == a) current = null;
+              }
+
+              @Override
+              public void onActivityDestroyed(Activity a) {
+                  if (dialogOwner == a) closeDialog();
+              }
+
+              /** Not over the lock screen, nor on see-through screens such as an overlay. */
+              private boolean fits(Activity a) {
+                  if (a == null || a.isFinishing() || a.isDestroyed()) return false;
+                  if (Build.VERSION.SDK_INT >= 24 && a.isInPictureInPictureMode()) return false;
+                  KeyguardManager k = (KeyguardManager) a.getSystemService(Context.KEYGUARD_SERVICE);
+                  if (k != null && k.isKeyguardLocked()) return false;
+                  Intent home = a.getPackageManager().getLaunchIntentForPackage(a.getPackageName());
+                  ComponentName first = home == null ? null : home.getComponent();
+                  if (first != null && first.equals(a.getComponentName())) return true;
+                  TypedArray t = a.obtainStyledAttributes(new int[] {
+                      android.R.attr.windowIsTranslucent, android.R.attr.windowIsFloating
+                  });
+                  try {
+                      return !t.getBoolean(0, false) && !t.getBoolean(1, false);
+                  } finally {
+                      t.recycle();
+                  }
+              }
+
+              // ---- is there something newer ----------------------------------------------
+
+              private void check() {
+                  HttpURLConnection c = null;
+                  try {
+                      c = open(address);
+                      if (c.getResponseCode() != 200) return;
+                      final JSONObject r = new JSONObject(readText(c.getInputStream()));
+                      if (!r.optBoolean("update")) return;
+                      final String url = r.getString("url");
+                      if (!url.startsWith("https://")) return;
+                      final String id = r.getString("id");
+                      main.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              try {
+                                  version = line(r.optString("version"), 40);
+                                  changes = line(r.optString("changes"), 1500);
+                                  found(id, url, r.optLong("bytes"), r.optLong("built"));
+                              } catch (Throwable ignored) {
+                                  // Asked again the next time the app opens.
+                              }
+                          }
+                      });
+                  } catch (Throwable ignored) {
+                      // No connection, or the site is down: the next check tries again.
+                  } finally {
+                      if (c != null) c.disconnect();
+                  }
+              }
+
+              private static String line(String text, int most) {
+                  String t = text == null ? "" : text.trim();
+                  return t.length() > most ? t.substring(0, most) : t;
+              }
+
+              private void found(String id, String url, long size, long built) {
+                  if (state != IDLE) return;
+                  buildId = id;
+                  fileUrl = url;
+                  bytes = size;
+                  builtAt = built;
+                  SharedPreferences p = prefs();
+                  long now = System.currentTimeMillis();
+                  boolean chosen = id.equals(p.getString("wanted", null))
+                          && Math.abs(now - p.getLong("wanted_at", 0)) < CONTINUE_WITHIN;
+                  if (chosen && mayInstall()) {
+                      download();
+                      return;
+                  }
+                  if (id.equals(p.getString("later", null))
+                          && Math.abs(now - p.getLong("later_at", 0)) < LATER) return;
+                  setState(OFFER);
+              }
+
+              private static HttpURLConnection open(String url) throws IOException {
+                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                  c.setConnectTimeout(15_000);
+                  c.setReadTimeout(30_000);
+                  c.setUseCaches(false);
+                  return c;
+              }
+
+              private static String readText(InputStream in) throws IOException {
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  byte[] buffer = new byte[4096];
+                  for (int n; (n = in.read(buffer)) > 0; ) {
+                      out.write(buffer, 0, n);
+                      if (out.size() > 65_536) throw new IOException("Too long");
+                  }
+                  return out.toString("UTF-8");
+              }
+
+              // ---- what the user sees ------------------------------------------------------
+
+              private void setState(int next) {
+                  state = next;
+                  closeDialog();
+                  show();
+              }
+
+              private void closeDialog() {
+                  AlertDialog d = dialog;
+                  dialog = null;
+                  dialogOwner = null;
+                  try {
+                      if (d != null) d.dismiss();
+                  } catch (Throwable ignored) {
+                      // Its screen is gone already.
+                  }
+              }
+
+              private String appName() {
+                  return String.valueOf(app.getApplicationInfo().loadLabel(app.getPackageManager()));
+              }
+
+              private void show() {
+                  if (dialog != null && dialog.isShowing()) return;
+                  final Activity a = current;
+                  if (state == IDLE || state == NEEDS_PERMISSION || !fits(a)) return;
+                  boolean dark = (a.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                          == Configuration.UI_MODE_NIGHT_YES;
+                  AlertDialog.Builder b = new AlertDialog.Builder(a, dark
+                          ? android.R.style.Theme_DeviceDefault_Dialog_Alert
+                          : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert);
+                  if (state == OFFER) {
+                      String about = "";
+                      if (builtAt > 0) {
+                          Date d = new Date(builtAt);
+                          about = "Built " + DateFormat.getMediumDateFormat(a).format(d) + ", "
+                                  + DateFormat.getTimeFormat(a).format(d)
+                                  + (bytes > 0 ? ", " + Formatter.formatShortFileSize(a, bytes) : "") + ".\n\n";
+                      }
+                      if (changes != null && !changes.isEmpty()) about = "What's new:\n" + changes + "\n\n" + about;
+                      b.setTitle(version == null || version.isEmpty()
+                                      ? "New version of " + appName() : appName() + " " + version)
+                              .setMessage(about + "The app closes while it updates. Your data stays.")
+                              .setPositiveButton("Update", new DialogInterface.OnClickListener() {
+                                  @Override
+                                  public void onClick(DialogInterface d, int which) {
+                                      update();
+                                  }
+                              })
+                              .setNegativeButton("Later", new DialogInterface.OnClickListener() {
+                                  @Override
+                                  public void onClick(DialogInterface d, int which) {
+                                      later();
+                                  }
+                              })
+                              .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                                  @Override
+                                  public void onCancel(DialogInterface d) {
+                                      later();
+                                  }
+                              });
+                  } else if (state == DOWNLOADING) {
+                      b.setTitle("Updating " + appName())
+                              .setMessage("Downloading")
+                              .setCancelable(false)
+                              .setNegativeButton("Cancel", new DialogInterface.OnClickListener() {
+                                  @Override
+                                  public void onClick(DialogInterface d, int which) {
+                                      stopped = true;
+                                      later();
+                                  }
+                              });
+                  } else if (state == INSTALLING) {
+                      b.setTitle("Updating " + appName())
+                              .setMessage("Installing. The app closes in a moment; open it again after that.")
+                              .setPositiveButton("Hide", new DialogInterface.OnClickListener() {
+                                  @Override
+                                  public void onClick(DialogInterface d, int which) {
+                                      state = IDLE;
+                                  }
+                              });
+                  } else {
+                      b.setTitle("The update didn't install")
+                              .setMessage(problem)
+                              .setPositiveButton("OK", null)
+                              .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                                  @Override
+                                  public void onDismiss(DialogInterface d) {
+                                      if (state != FAILED || dialog != d) return;
+                                      if (refused) later();
+                                      else state = IDLE;
+                                  }
+                              });
+                  }
+                  AlertDialog d = b.create();
+                  d.setCanceledOnTouchOutside(false);
+                  dialog = d;
+                  dialogOwner = a;
+                  d.show();
+              }
+
+              private void later() {
+                  state = IDLE;
+                  closeDialog();
+                  prefs().edit().putString("later", buildId)
+                          .putLong("later_at", System.currentTimeMillis()).apply();
+              }
+
+              private void fail(final String why) {
+                  main.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          if (state == IDLE) return;
+                          problem = why;
+                          refused = false;
+                          setState(FAILED);
+                      }
+                  });
+              }
+
+              // ---- update --------------------------------------------------------------------
+
+              private boolean mayInstall() {
+                  return Build.VERSION.SDK_INT < 26 || app.getPackageManager().canRequestPackageInstalls();
+              }
+
+              private void update() {
+                  prefs().edit().putString("wanted", buildId)
+                          .putLong("wanted_at", System.currentTimeMillis()).commit();
+                  if (mayInstall()) {
+                      download();
+                      return;
+                  }
+                  Activity a = current;
+                  state = NEEDS_PERMISSION;
+                  closeDialog();
+                  try {
+                      if (a == null) throw new IllegalStateException();
+                      a.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                              Uri.parse("package:" + app.getPackageName())));
+                  } catch (Throwable e) {
+                      fail("Allow " + appName() + " to install apps in Android's settings, under "
+                              + "\"Install unknown apps\", then open it again.");
+                  }
+              }
+
+              private void download() {
+                  stopped = false;
+                  // Used up: a download that fails is offered again, not started by itself.
+                  prefs().edit().remove("wanted").commit();
+                  setState(DOWNLOADING);
+                  new Thread("apkforge-update") {
+                      @Override
+                      public void run() {
+                          install();
+                      }
+                  }.start();
+              }
+
+              /** Streams the APK straight into Android's installer, then asks it to install. */
+              private void install() {
+                  PackageInstaller installer = app.getPackageManager().getPackageInstaller();
+                  PackageInstaller.Session session = null;
+                  HttpURLConnection c = null;
+                  boolean handedOver = false;
+                  try {
+                      // A download that was cut off earlier leaves a session behind.
+                      int old = prefs().getInt("session", -1);
+                      if (old != -1) abandon(installer, old);
+
+                      c = open(fileUrl);
+                      int answer = c.getResponseCode();
+                      if (answer != 200) throw new IOException("The download answered " + answer + ".");
+                      String length = c.getHeaderField("Content-Length");
+                      long total = length != null && length.matches("\\d{1,12}") ? Long.parseLong(length) : bytes;
+
+                      PackageInstaller.SessionParams how = new PackageInstaller.SessionParams(
+                              PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                      how.setAppPackageName(app.getPackageName());
+                      if (total > 0) how.setSize(total);
+                      if (Build.VERSION.SDK_INT >= 31) {
+                          // Lets Android skip its own question where its rules allow that for an
+                          // app that updates itself. By reflection: older projects compile too.
+                          try {
+                              PackageInstaller.SessionParams.class
+                                      .getMethod("setRequireUserAction", int.class)
+                                      .invoke(how, 2 /* USER_ACTION_NOT_REQUIRED */);
+                          } catch (Throwable ignored) {
+                              // Android asks, as it always did.
+                          }
+                      }
+                      int id = installer.createSession(how);
+                      prefs().edit().putInt("session", id).commit();
+                      session = installer.openSession(id);
+
+                      long got = 0;
+                      InputStream in = c.getInputStream();
+                      OutputStream out = session.openWrite("app.apk", 0, total > 0 ? total : -1);
+                      try {
+                          byte[] buffer = new byte[65_536];
+                          int shown = -1;
+                          for (int n; (n = in.read(buffer)) > 0; ) {
+                              if (stopped) return;
+                              out.write(buffer, 0, n);
+                              got += n;
+                              int percent = total > 0 ? (int) (got * 100 / total) : -1;
+                              if (percent > shown) progress(shown = percent);
+                          }
+                          session.fsync(out);
+                      } finally {
+                          out.close();
+                      }
+                      if (total > 0 && got != total) throw new IOException("The download was cut off.");
+                      if (stopped) return;
+
+                      prefs().edit().putLong("installing_at", System.currentTimeMillis()).commit();
+                      main.post(new Runnable() {
+                          @Override
+                          public void run() {
+                              if (state == DOWNLOADING) setState(INSTALLING);
+                          }
+                      });
+                      Intent back = new Intent(app, UpdatesReceiver.class).setAction(STATUS)
+                              .setPackage(app.getPackageName());
+                      // Android fills in the result, so this one may not be immutable.
+                      int flags = PendingIntent.FLAG_UPDATE_CURRENT
+                              | (Build.VERSION.SDK_INT >= 31 ? 0x02000000 /* FLAG_MUTABLE */ : 0);
+                      session.commit(PendingIntent.getBroadcast(app, id, back, flags).getIntentSender());
+                      handedOver = true;
+                  } catch (Throwable e) {
+                      if (!stopped) {
+                          String why = e.getMessage();
+                          fail("The download didn't finish. Check the connection and try again."
+                                  + (why == null ? "" : "\n\n" + why));
+                      }
+                  } finally {
+                      if (session != null) session.close();
+                      if (!handedOver) {
+                          int id = prefs().getInt("session", -1);
+                          if (id != -1) abandon(installer, id);
+                      }
+                      prefs().edit().remove("session").apply();
+                      if (c != null) c.disconnect();
+                  }
+              }
+
+              private static void abandon(PackageInstaller installer, int id) {
+                  try {
+                      installer.abandonSession(id);
+                  } catch (Throwable ignored) {
+                      // Android has cleaned it up already.
+                  }
+              }
+
+              private void progress(final int percent) {
+                  main.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          if (state == DOWNLOADING && dialog != null)
+                              dialog.setMessage("Downloading, " + percent + "%");
+                      }
+                  });
+              }
+
+              // ---- Android's answer --------------------------------------------------------------
+
+              void answered(Context c, Intent result) {
+                  if (!result.hasExtra(PackageInstaller.EXTRA_STATUS)) return;
+                  int status = result.getIntExtra(PackageInstaller.EXTRA_STATUS,
+                          PackageInstaller.STATUS_FAILURE);
+                  if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                      Intent ask = result.getParcelableExtra(Intent.EXTRA_INTENT);
+                      state = IDLE;
+                      closeDialog();
+                      if (ask == null) return;
+                      if (current != null) current.startActivity(ask);
+                      else c.startActivity(ask.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                      return;
+                  }
+                  if (status == PackageInstaller.STATUS_SUCCESS) {
+                      // Often heard by the new version already, before it hears that it was
+                      // replaced: UpdatesReceiver still needs "installing_at" then.
+                      state = IDLE;
+                      closeDialog();
+                      return;
+                  }
+                  prefs().edit().remove("installing_at").apply();
+                  if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
+                      later(); // The user said no to Android.
+                  } else {
+                      refused = true;
+                      problem = explain(status, result.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+                      setState(FAILED);
+                  }
+              }
+
+              static String explain(int status, String message) {
+                  String m = message == null ? "" : message;
+                  if (m.contains("VERSION_DOWNGRADE"))
+                      return "This build has a lower version number than the one on your phone. "
+                              + "Raise versionCode in the project and build it again.";
+                  if (m.contains("UPDATE_INCOMPATIBLE") || m.contains("signatures do not match"))
+                      return "This build is signed with another key than the one on your phone.";
+                  if (status == PackageInstaller.STATUS_FAILURE_STORAGE)
+                      return "There isn't enough free space on your phone.";
+                  if (status == PackageInstaller.STATUS_FAILURE_BLOCKED)
+                      return "Your phone blocked it. On a Samsung phone, look at Auto Blocker under "
+                              + "Security and privacy.";
+                  if (status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE)
+                      return "This build doesn't fit your phone or its Android version.\n\n" + m;
+                  return "Android refused it.\n\n" + m;
+              }
+
+              // ---- not used ------------------------------------------------------------------------
+
+              @Override public void onActivityCreated(Activity a, Bundle b) {}
+              @Override public void onActivityStarted(Activity a) {}
+              @Override public void onActivityStopped(Activity a) {}
+              @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
+              @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
+              @Override public String getType(Uri u) { return null; }
+              @Override public Uri insert(Uri u, ContentValues v) { return null; }
+              @Override public int delete(Uri u, String s, String[] a) { return 0; }
+              @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+          }
+          APKFORGE_UPDATES_JAVA
+          cat > "$RUNNER_TEMP/apkforge-updates/UpdatesReceiver.java" <<'APKFORGE_UPDATESRECEIVER_JAVA'
+          package app.apkforge.updates;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+
+          /** Hears from Android how an install went, and that the app was replaced. Not reachable by other apps. */
+          public final class UpdatesReceiver extends BroadcastReceiver {
+              private static final String CHANNEL = "apkforge_updates";
+
+              @Override
+              public void onReceive(Context c, Intent i) {
+                  try {
+                      if (Updates.STATUS.equals(i.getAction())) {
+                          if (Updates.self != null) Updates.self.answered(c, i);
+                      } else if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(i.getAction())) {
+                          replaced(c);
+                      }
+                  } catch (Throwable ignored) {
+                      // Never the app's problem.
+                  }
+              }
+
+              /** The app was closed to be updated: one tap opens it again. Silent if it may not notify. */
+              private static void replaced(Context c) {
+                  SharedPreferences p = c.getSharedPreferences(Updates.PREFS, Context.MODE_PRIVATE);
+                  long at = p.getLong("installing_at", 0);
+                  p.edit().clear().apply();
+                  if (Math.abs(System.currentTimeMillis() - at) > Updates.CONTINUE_WITHIN) return;
+                  Intent open = c.getPackageManager().getLaunchIntentForPackage(c.getPackageName());
+                  NotificationManager n =
+                          (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+                  if (open == null || n == null) return;
+                  Notification.Builder b;
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      n.createNotificationChannel(new NotificationChannel(
+                              CHANNEL, "Updates", NotificationManager.IMPORTANCE_DEFAULT));
+                      b = new Notification.Builder(c, CHANNEL);
+                  } else {
+                      b = new Notification.Builder(c);
+                  }
+                  CharSequence name = c.getApplicationInfo().loadLabel(c.getPackageManager());
+                  n.notify(CHANNEL, 1, b.setSmallIcon(android.R.drawable.stat_sys_download_done)
+                          .setContentTitle(name + " is updated")
+                          .setContentText("Tap to open it.")
+                          .setAutoCancel(true)
+                          .setContentIntent(PendingIntent.getActivity(c, 0, open,
+                                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))
+                          .build());
+              }
+          }
+          APKFORGE_UPDATESRECEIVER_JAVA
+
       - name: Gradle build
         working-directory: project/android
         env:
@@ -3259,8 +4005,34 @@ jobs:
           # --continue lets assembleRelease finish even when bundleRelease breaks,
           # so a bad bundle can never take a good APK down with it.
           set +e
-          gradle_release assembleRelease bundleRelease --continue 2>&1 | tee /tmp/apkforge-gradle.log
-          GRADLE_RC=${PIPESTATUS[0]}
+          build() {
+            gradle_release "$@" --continue 2>&1 | tee /tmp/apkforge-gradle.log
+            return "${PIPESTATUS[0]}"
+          }
+          APP_DIR=app
+          UPDATES_NOTE="$RUNNER_TEMP/apkforge-updates-note.txt"
+          updates() { python3 "$RUNNER_TEMP/apkforge-updates/inject.py" "$1" "$APP_DIR"; }
+          has_apk() { [ -n "$(find "$APP_DIR/build/outputs/apk" -path '*release*' -name '*.apk' ! -name '*unsigned*' 2>/dev/null | head -n 1)" ]; }
+          build_all() {
+            if [ -z "${UPDATE_URL:-}" ]; then build assembleRelease bundleRelease; return; fi
+            if ! updates add 2> "$UPDATES_NOTE"; then
+              cat "$UPDATES_NOTE"
+              build assembleRelease bundleRelease; return
+            fi
+            echo "One-tap updates: added to the APK"
+            build assembleRelease
+            local rc=$?
+            updates remove
+            if ! has_apk && grep -Eq 'apkforge[./]updates|AndroidManifest' /tmp/apkforge-gradle.log; then
+              echo "One-tap updates were left out: they don't compile in this project. The build log says why." | tee "$UPDATES_NOTE"
+              build assembleRelease bundleRelease; return
+            fi
+            has_apk || return "$rc"
+            echo added > "$UPDATES_NOTE"
+            build bundleRelease
+          }
+          build_all
+          GRADLE_RC=$?
           set -e
           # Gradle leaves app-release-unsigned.apk behind whenever it also had to
           # produce an unsigned variant. Both files match the artifact upload
@@ -3738,6 +4510,7 @@ jobs:
           cat "$FINAL"
 
       - name: Publish artifacts to APKForge (instant finalize)
+        id: publish
         if: success()
         working-directory: project
         run: |
@@ -3771,9 +4544,19 @@ jobs:
           curl -fsS --retry 3 --retry-delay 1 -X POST "$FINALIZE_ENDPOINT" -H 'content-type: application/json' --data-binary @/tmp/apkforge-sign-req.json -o /tmp/apkforge-sign.json || { echo "APKForge publish: could not get upload URLs; server will pull from GitHub instead"; exit 0; }
           APK_URL="$(python3 -c 'import json;print(json.load(open("/tmp/apkforge-sign.json")).get("uploads",{}).get("apk",""))')"
           AAB_URL="$(python3 -c 'import json;print(json.load(open("/tmp/apkforge-sign.json")).get("uploads",{}).get("aab",""))')"
-          [ -n "$APK_URL" ] || { echo "APKForge publish: no APK upload URL returned"; exit 0; }
+          SEALED_DIR="$GITHUB_WORKSPACE/apkforge-sealed"
+          mkdir -p "$SEALED_DIR"
+          seal() {
+            KEY="$(python3 -c 'import json,sys;print(json.load(open("/tmp/apkforge-sign.json")).get("seal",{}).get(sys.argv[1],""))' "$1")"
+            [ -n "$KEY" ] || return 1
+            echo "::add-mask::$KEY"
+            openssl enc -aes-256-ctr -K "$KEY" -iv 00000000000000000000000000000000 -in "$2" -out "$SEALED_DIR/$1.bin"
+          }
+          SEALED=""
+          if seal apk "$APK" && { [ -z "$AAB" ] || seal aab "$AAB"; }; then SEALED=1; fi
+          [ -n "$SEALED$APK_URL" ] || { echo "APKForge publish: no APK upload URL returned"; exit 0; }
           up() { curl -fsS --retry 3 --retry-delay 1 -X PUT "$2" -H "content-type: $3" --data-binary @"$1" -o /dev/null; }
-          up "$APK" "$APK_URL" application/vnd.android.package-archive &
+          [ -n "$SEALED" ] || up "$APK" "$APK_URL" application/vnd.android.package-archive &
           APK_PID=$!
           AAB_PID=""
           if [ -n "$AAB" ] && [ -n "$AAB_URL" ]; then
@@ -3783,6 +4566,7 @@ jobs:
           wait $APK_PID
           APK_RC=$?
           AAB_RC=1
+          [ -n "$SEALED" ] && [ -n "$AAB" ] && AAB_RC=0
           if [ -n "$AAB_PID" ]; then
             wait $AAB_PID
             AAB_RC=$?
@@ -3793,6 +4577,11 @@ jobs:
           fi
           python3 - "$AAB_RC" > /tmp/apkforge-fast.json <<'PYEOF'
           import json, os, sys
+          updates = ""
+          try:
+            updates = open(os.environ["RUNNER_TEMP"] + "/apkforge-updates-note.txt").read()[-300:].strip()
+          except Exception:
+            pass
           note = ""
           if sys.argv[1] != "0":
             try:
@@ -3806,13 +4595,33 @@ jobs:
             "runId": os.environ.get("GITHUB_RUN_ID", ""),
             "jobStatus": "success",
             "aabNote": note,
+            "updatesNote": updates,
           }))
           PYEOF
-          curl -fsS --retry 3 --retry-delay 1 -X POST "$FINALIZE_ENDPOINT" -H 'content-type: application/json' --data-binary @/tmp/apkforge-fast.json || echo "APKForge publish: finalize call failed; fallback finalize will run"
+          curl -fsS --retry 3 --retry-delay 1 -X POST "$FINALIZE_ENDPOINT" -H 'content-type: application/json' --data-binary @/tmp/apkforge-fast.json -o /tmp/apkforge-fast-answer.json || echo "APKForge publish: finalize call failed; fallback finalize will run"
+          # APKForge has the files now. This repository is public, so they are
+          # not kept here as well.
+          if grep -q '"status": *"success"' /tmp/apkforge-fast-answer.json 2>/dev/null; then
+            echo "APKForge has the finished files"
+            echo "apk_kept=true" >> "$GITHUB_OUTPUT"
+            [ "$AAB_RC" -eq 0 ] && echo "aab_kept=true" >> "$GITHUB_OUTPUT"
+          fi
+          [ -n "$SEALED" ] && echo "sealed=true" >> "$GITHUB_OUTPUT"
           exit 0
 
+      - name: Hand the encrypted files to APKForge
+        id: sealed
+        if: success() && steps.publish.outputs.sealed == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-${{ github.event.inputs.build_id }}
+          path: apkforge-sealed/*.bin
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - name: Upload APK
-        if: success() || failure()
+        if: (success() || failure()) && steps.publish.outputs.apk_kept != 'true' && steps.sealed.outcome != 'success'
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ github.event.inputs.build_id }}
@@ -3830,7 +4639,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Upload AAB
-        if: success() || failure()
+        if: (success() || failure()) && steps.publish.outputs.aab_kept != 'true' && steps.sealed.outcome != 'success'
         uses: actions/upload-artifact@v4
         with:
           name: aab-${{ github.event.inputs.build_id }}
