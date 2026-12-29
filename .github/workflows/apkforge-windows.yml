@@ -9,6 +9,8 @@ on:
       app_name: { description: "Program name", required: true }
       app_id: { description: "Reverse-DNS app id", required: true }
       config: { description: "What to build, as JSON", required: true }
+      update_url: { description: "Address the program asks for newer builds (empty: no one-tap updates)", required: false, default: "" }
+      upload_urls: { description: "Where APKForge takes the finished files, as JSON", required: false, default: "" }
       node_version: { description: "Node.js major version", required: false, default: "22" }
 
 permissions: {}
@@ -22,23 +24,24 @@ jobs:
       - name: Hide private links from this log
         shell: bash
         run: |
-          for k in source_url apk_url logo_url screenshot_urls run_token diagnostic_token commands_b64; do
+          for k in source_url apk_url logo_url screenshot_urls run_token diagnostic_token update_url upload_urls commands_b64; do
             jq -r --arg k "$k" '.inputs[$k] // empty | (fromjson? // .) | if type == "object" then .[] else . end | tostring | select(. != "") | "::add-mask::" + .' "$GITHUB_EVENT_PATH"
           done
 
       - name: Prepare the builder
         shell: bash
         run: |
-          cat > "$RUNNER_TEMP/builder.mjs" <<'APKFORGE_BUILDER'
+          cat > "$RUNNER_TEMP/builder.mjs" <<'APKFORGE_FILE'
           // Runs on GitHub's Windows machine (windows-workflow.ts puts it there) and
           // turns one project into the Windows files that were asked for.
           //   node builder.mjs fetch | install | build | package | check
           // Everything it needs comes from the run's own inputs, never from the shell, so
           // a project's name can't become a command. It also runs on Linux for the tests.
           import { spawn, spawnSync } from "node:child_process";
-          import { createHash } from "node:crypto";
+          import { createCipheriv, createHash } from "node:crypto";
           import fs from "node:fs";
           import path from "node:path";
+          import { pipeline } from "node:stream/promises";
           import { fileURLToPath, pathToFileURL } from "node:url";
 
           const WIN = process.platform === "win32";
@@ -60,6 +63,7 @@ jobs:
           const inputs = readJson(process.env.GITHUB_EVENT_PATH, {}).inputs ?? {};
           const cfg = JSON.parse(inputs.config || "{}");
           const state = readJson(STATE, { notes: [] });
+          const HERE = path.dirname(fileURLToPath(import.meta.url));
           const save = () => fs.writeFileSync(STATE, JSON.stringify(state));
           const log = (s) => console.log(`[pc] ${s}`);
           const note = (s) => {
@@ -115,6 +119,87 @@ jobs:
             zip: "-Folder.zip",
           };
           const finalName = (o) => `${fileName(NAME)}-${VERSION}${ENDING[o]}`;
+
+          // ---- one-tap updates -------------------------------------------------------
+
+          const updatesOn = () =>
+            !!inputs.update_url && !state.updatesOff && (wants("installer") || wants("portable"));
+          /** Says on the build's page why this program can't update itself. */
+          const withoutUpdates = (why) => {
+            if (!inputs.update_url) return;
+            log(`One-tap updates left out: ${why}`);
+            state.updatesOff = why;
+            save();
+          };
+          /** The updater for C# or Python, with this program's own address and name in it. */
+          function updater(file, to, more = {}) {
+            const fill = {
+              __ADDRESS__: JSON.stringify(inputs.update_url),
+              __NAME__: JSON.stringify(NAME),
+              __ID__: JSON.stringify(ID),
+              ...more,
+            };
+            const text = fs
+              .readFileSync(path.join(HERE, file), "utf8")
+              .replace(/__[A-Z]+(_[A-Z]+)*__/g, (k) => fill[k] ?? k);
+            fs.writeFileSync(to, text);
+            return to;
+          }
+          /** The names in an Electron program's app.asar, or of its unpacked app folder. */
+          export function packedFiles(resources) {
+            const asar = path.join(resources, "app.asar");
+            if (!fs.existsSync(asar))
+              return exists(resources, "app") ? walk(path.join(resources, "app")).map(slashes) : [];
+            const fd = fs.openSync(asar, "r");
+            try {
+              const size = Buffer.alloc(16);
+              fs.readSync(fd, size, 0, 16, 0);
+              const text = Buffer.alloc(size.readUInt32LE(12));
+              fs.readSync(fd, text, 0, text.length, 16);
+              const names = [];
+              const look = (at, dir) => {
+                for (const [n, e] of Object.entries(dir.files ?? {}))
+                  if (e.files) look(`${at}${n}/`, e);
+                  else names.push(at + n);
+              };
+              look("", JSON.parse(text.toString("utf8")));
+              return names;
+            } finally {
+              fs.closeSync(fd);
+            }
+          }
+          const slashes = (f) => f.replaceAll("\\", "/");
+
+          /**
+           * Puts the updater in front of an Electron project's own main file, in the same
+           * folder, so the project's list of files to pack covers it too.
+           */
+          export function wrapElectronMain(dir, pkg, config) {
+            const wanted = slashes(path.posix.normalize(slashes(pkg.main || "index.js"))).replace(
+              /^\.?\//,
+              "",
+            );
+            const main = [wanted, `${wanted}.js`, `${wanted}/index.js`].find((f) => {
+              const st = fs.statSync(path.join(dir, f), { throwIfNoEntry: false });
+              return st?.isFile();
+            });
+            if (!main) return null;
+            const module = /\.mjs$/.test(main) || (pkg.type === "module" && !/\.cjs$/.test(main));
+            const at = path.posix.dirname(main);
+            const own = `./${path.posix.basename(main)}`;
+            fs.copyFileSync(path.join(HERE, "updates.cjs"), path.join(dir, at, "apkforge-updates.cjs"));
+            const text = JSON.stringify(config);
+            const files = { "apkforge-start.cjs": `require("./apkforge-updates.cjs")(${text});\n` };
+            let name = "apkforge-start.cjs";
+            if (module) {
+              // Imports, not import(): Electron waits for these before it is "ready".
+              name = "apkforge-main.mjs";
+              files[name] = `import "./apkforge-start.cjs";\nimport ${JSON.stringify(own)};\n`;
+            } else files[name] += `require(${JSON.stringify(own)});\n`;
+            for (const [n, t] of Object.entries(files)) fs.writeFileSync(path.join(dir, at, n), t);
+            const clean = (n) => (at === "." ? n : `${at}/${n}`);
+            return { main: clean(name), files: ["apkforge-updates.cjs", ...Object.keys(files)].map(clean) };
+          }
 
           // ---- files -----------------------------------------------------------------
 
@@ -174,7 +259,10 @@ jobs:
                   .replaceAll(SRC + path.sep, "")
                   .trim();
                 if (code === 0 || soft) resolve({ code, tail, reason });
-                else reject(new BuildError(`${path.basename(cmd)}: ${reason.slice(0, 300)}`));
+                else
+                  reject(
+                    Object.assign(new BuildError(`${path.basename(cmd)}: ${reason.slice(0, 300)}`), { tail }),
+                  );
               };
               p.on("error", (e) => done(1, e.message));
               p.on("close", (code) => done(code ?? 1));
@@ -234,6 +322,9 @@ jobs:
                   .join(""),
               );
             state.notes = [];
+            delete state.updatesOff;
+            if (inputs.update_url && ["tauri", "msbuild", "cmake"].includes(cfg.kind))
+              withoutUpdates("Tauri, C++ and Visual Studio projects can't have them yet.");
             save();
             log(`${cfg.kind} project in ${cfg.path || "."}, ${walk(SRC).length} files`);
           }
@@ -374,11 +465,15 @@ jobs:
               recursive: true,
               filter: (f) => !/[\\/](node_modules|\.git|android|ios)$/.test(f),
             });
-            const here = path.dirname(fileURLToPath(import.meta.url));
-            fs.copyFileSync(path.join(here, "shell-main.cjs"), path.join(shell, "main.cjs"));
+            fs.copyFileSync(path.join(HERE, "shell-main.cjs"), path.join(shell, "main.cjs"));
+            if (updatesOn()) fs.copyFileSync(path.join(HERE, "updates.cjs"), path.join(shell, "updates.cjs"));
             fs.writeFileSync(
               path.join(shell, "app.config.json"),
-              JSON.stringify({ name: NAME, port: portFor(ID) }),
+              JSON.stringify({
+                name: NAME,
+                port: portFor(ID),
+                ...(updatesOn() ? { updates: { address: inputs.update_url, name: NAME } } : {}),
+              }),
             );
             fs.writeFileSync(
               path.join(shell, "package.json"),
@@ -393,7 +488,7 @@ jobs:
                   main: "main.cjs",
                   devDependencies: { electron: SHELL_ELECTRON, "electron-builder": SHELL_BUILDER },
                   build: {
-                    files: ["main.cjs", "app.config.json", "app/**"],
+                    files: ["main.cjs", "updates.cjs", "app.config.json", "app/**"],
                     nsis: { oneClick: false, allowToChangeInstallationDirectory: true },
                     msi: { perMachine: true },
                   },
@@ -430,6 +525,18 @@ jobs:
             if (!pkg.description) {
               pkg.description = NAME;
               changed = true;
+            }
+            if (updatesOn()) {
+              if ({ ...pkg.dependencies, ...pkg.devDependencies }["@electron-forge/cli"])
+                withoutUpdates("Electron Forge packs this program itself.");
+              else {
+                const wrapped = wrapElectronMain(dir, pkg, { address: inputs.update_url, name: NAME });
+                if (wrapped) {
+                  state.wrapped = { main: pkg.main ?? null, files: wrapped.files };
+                  pkg.main = wrapped.main;
+                  changed = true;
+                } else withoutUpdates("its main file wasn't found after the build.");
+              }
             }
             if (changed) fs.writeFileSync(file, JSON.stringify(pkg, null, 2));
             state.electron = dir;
@@ -525,6 +632,21 @@ jobs:
               if (f) fs.renameSync(path.join(out, f), path.join(MADE, finalName(o)));
             }
             const folder = state.prepackaged ?? path.join(out, "win-unpacked");
+            if (state.wrapped) {
+              const packed = packedFiles(path.join(folder, "resources"));
+              if (!state.wrapped.files.every((f) => packed.includes(f))) {
+                // The project packs a fixed list of files. Without the updater's own files
+                // the program wouldn't start, so it goes back to how it was.
+                const file = path.join(dir, "package.json");
+                const pkg = readJson(file, {});
+                if (state.wrapped.main) pkg.main = state.wrapped.main;
+                else delete pkg.main;
+                fs.writeFileSync(file, JSON.stringify(pkg, null, 2));
+                delete state.wrapped;
+                withoutUpdates("the project's own list of files to pack leaves the updater out.");
+                return packageElectron();
+              }
+            }
             if (!fs.existsSync(folder)) return;
             state.opens = mainExe(folder);
             if (wants("zip")) await zipFolder(folder);
@@ -619,13 +741,58 @@ jobs:
                 proj,
                 "-getProperty:AssemblyName",
                 "-getProperty:TargetFramework",
+                "-getProperty:OutputType",
+                "-getProperty:LangVersion",
                 ...(cfg.framework ? [`-p:TargetFramework=${cfg.framework}`] : []),
               ]),
             )?.Properties;
             const exe = `${props?.AssemblyName || path.parse(proj).name}.exe`;
             const old = /^net4/.test(props?.TargetFramework || cfg.framework || "");
             const icon = await makeIcon(null);
-            const publish = (out, extra) =>
+            if (updatesOn() && !/\.csproj$/i.test(proj)) withoutUpdates("they need a C# project.");
+            if (updatesOn() && !/^winexe$/i.test(props?.OutputType ?? ""))
+              withoutUpdates("they need a program with a window.");
+            const withUpdater = (oneFile) => {
+              if (!updatesOn()) return [];
+              const targets = path.join(TEMP, "apkforge-updates.targets");
+              fs.writeFileSync(
+                targets,
+                `<Project>
+            <PropertyGroup Condition="'$(MSBuildProjectFullPath)' == '$(ApkforgeProject)' and '$(ApkforgeLang)' != ''">
+              <LangVersion>$(ApkforgeLang)</LangVersion>
+            </PropertyGroup>
+            <ItemGroup Condition="'$(MSBuildProjectFullPath)' == '$(ApkforgeProject)'">
+              <Compile Include="$(ApkforgeUpdates)" Visible="false" />
+            </ItemGroup>
+          </Project>`,
+              );
+              const source = updater(
+                "Updates.cs",
+                path.join(TEMP, `ApkforgeUpdates${oneFile ? "One" : ""}.cs`),
+                {
+                  __ONE_FILE__: String(oneFile),
+                },
+              );
+              // The updater starts by itself, which needs C# 9; older projects compile the same with it.
+              const lang = props?.LangVersion || (old ? "7.3" : "");
+              return [
+                `-p:CustomAfterMicrosoftCommonTargets=${targets}`,
+                `-p:ApkforgeProject=${proj}`,
+                `-p:ApkforgeUpdates=${source}`,
+                ...(parseFloat(lang) < 9 || (old && lang === "default") ? ["-p:ApkforgeLang=9.0"] : []),
+              ];
+            };
+            const publish = async (out, extra, oneFile = false) => {
+              const added = withUpdater(oneFile);
+              try {
+                return await compile(out, [...extra, ...added]);
+              } catch (e) {
+                if (!added.length || !/Apkforge|CS8\d{3}|LangVersion/.test(e.tail ?? e.message)) throw e;
+                withoutUpdates("they don't compile in this project. The build log says why.");
+                return compile(out, extra);
+              }
+            };
+            const compile = (out, extra) =>
               run("dotnet", [
                 "publish",
                 proj,
@@ -651,17 +818,21 @@ jobs:
 
             if (old) {
               const files = walk(WORK).filter((x) => !/\.(config|xml|pdb)$/i.test(x));
-              if (files.length === 1) state.single = path.join(WORK, files[0]);
+              if (files.length === 1) {
+                // The file is the whole program, so it may replace itself.
+                if (updatesOn()) await publish(WORK, ["-p:PublishSingleFile=false"], true);
+                state.single = path.join(WORK, files[0]);
+              }
               return;
             }
             const one = path.join(TEMP, "single");
             const single = ["-p:PublishSingleFile=true", "-p:EnableCompressionInSingleFile=true"];
-            await publish(one, [...single, "-p:IncludeNativeLibrariesForSelfExtract=true"]);
+            await publish(one, [...single, "-p:IncludeNativeLibrariesForSelfExtract=true"], true);
             const extra = () => walk(one).filter((x) => x !== state.exe && !/\.(pdb|xml)$/i.test(x));
             if (extra().length) {
               // Files the program expects beside it have to travel inside the .exe too.
               log(`Also packing ${extra().length} extra files into the portable .exe`);
-              await publish(one, [...single, "-p:IncludeAllContentForSelfExtract=true"]);
+              await publish(one, [...single, "-p:IncludeAllContentForSelfExtract=true"], true);
               note(
                 "The portable .exe unpacks itself into a temporary folder each time it starts. Settings the program saves beside itself are lost there; use the installer if it does that.",
               );
@@ -713,6 +884,7 @@ jobs:
             const main = projectFile();
             const icon = await makeIcon(null);
             const name = fileName(NAME);
+            if (cfg.console) withoutUpdates("they need a program with a window.");
             const common = [
               "-m",
               "PyInstaller",
@@ -730,6 +902,9 @@ jobs:
               "--specpath",
               TEMP,
               ...(icon ? ["--icon", icon] : []),
+              ...(updatesOn()
+                ? ["--runtime-hook", updater("updates.py", path.join(TEMP, "apkforge_updates.py"))]
+                : []),
               ...pythonData(dir).flatMap(([from, to]) => [
                 "--add-data",
                 `${path.join(dir, from)}${path.delimiter}${to}`,
@@ -1002,6 +1177,13 @@ jobs:
 
           [Run]
           Filename: "{app}\\${innoText(exe)}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,${n}}"; Flags: nowait postinstall skipifsilent shellexec
+          Filename: "{app}\\${innoText(exe)}"; WorkingDir: "{app}"; Flags: nowait shellexec runasoriginaluser; Check: OneTapUpdate
+
+          [Code]
+          function OneTapUpdate: Boolean;
+          begin
+            Result := ExpandConstant('{param:apkforge|no}') = 'update';
+          end;
           `;
           }
 
@@ -1149,7 +1331,11 @@ jobs:
             if (!WIN || !exe || !fs.existsSync(exe)) return;
             log(`Starting ${path.basename(exe)} for 15 seconds`);
             const result = await new Promise((resolve) => {
-              const p = spawn(exe, [], { cwd: path.dirname(exe), stdio: "ignore" });
+              const p = spawn(exe, [], {
+                cwd: path.dirname(exe),
+                stdio: "ignore",
+                env: { ...process.env, APKFORGE_BUILDING: "1" },
+              });
               const timer = setTimeout(() => {
                 spawnSync("taskkill", ["/pid", String(p.pid), "/t", "/f"], { stdio: "ignore" });
                 resolve("open");
@@ -1163,6 +1349,45 @@ jobs:
               note(
                 `Started on a Windows machine, but it closed by itself (${typeof result === "number" ? `code ${result >>> 0 > 255 ? `0x${(result >>> 0).toString(16)}` : result}` : result}). It may need something that machine doesn't have, or it may fail on your PC too.`,
               );
+          }
+
+          const SEALED_DIR = path.join(TEMP, "sealed");
+          /** Encrypted, so that only APKForge can read it on its way through the public repository. */
+          async function sealFile(from, kind, key) {
+            fs.mkdirSync(SEALED_DIR, { recursive: true });
+            await pipeline(
+              fs.createReadStream(from),
+              createCipheriv("aes-256-ctr", Buffer.from(key, "hex"), Buffer.alloc(16)),
+              fs.createWriteStream(path.join(SEALED_DIR, `${kind}.bin`)),
+            );
+          }
+
+          /** Larger files stay on GitHub, and so does what APKForge's storage refuses. */
+          const STORE_LIMIT = 100 * 1024 * 1024;
+          /**
+           * Gives the finished files to APKForge itself. This machine's repository is
+           * public, so only what doesn't fit there is kept here.
+           */
+          async function handOver(files) {
+            const to = JSON.parse(inputs.upload_urls || "{}");
+            for (const f of files) {
+              if (to[`seal_${f.output}`]) {
+                await sealFile(path.join(MADE, f.name), f.output, to[`seal_${f.output}`]);
+                f.sealed = true;
+                continue;
+              }
+              if (!to[f.output] || f.size > STORE_LIMIT) continue;
+              for (let i = 1; i <= 3 && !f.stored; i++) {
+                const res = await fetch(to[f.output], {
+                  method: "PUT",
+                  headers: { "content-type": "application/octet-stream" },
+                  body: fs.readFileSync(path.join(MADE, f.name)),
+                }).catch((e) => ({ ok: false, status: e.message }));
+                f.stored = res.ok;
+                log(`${f.name}: ${res.ok ? "handed to APKForge" : `not taken by APKForge (${res.status})`}`);
+                if (!res.ok && res.status >= 400 && res.status < 500) break;
+              }
+            }
           }
 
           async function check() {
@@ -1187,14 +1412,35 @@ jobs:
             if (!files.length)
               fail(`None of the files you asked for could be made. ${state.notes.at(-1) ?? ""}`.trim());
             await tryOpen().catch((e) => log(`The start check did not run: ${e.message}`));
+            await handOver(files);
             fs.writeFileSync(
               path.join(TEMP, "pc-report.json"),
-              JSON.stringify({ files, notes: state.notes }, null, 2),
+              JSON.stringify(
+                {
+                  files,
+                  notes: state.notes,
+                  ...(inputs.update_url
+                    ? {
+                        updates: state.updatesOff
+                          ? `This build can't update itself: ${state.updatesOff}`
+                          : wants("installer") || wants("portable")
+                            ? "added"
+                            : "Only the installer and the portable .exe can update themselves.",
+                      }
+                    : {}),
+                },
+                null,
+                2,
+              ),
             );
             if (process.env.GITHUB_OUTPUT)
               fs.appendFileSync(
                 process.env.GITHUB_OUTPUT,
-                files.map((f) => `${f.output}=${path.join(MADE, f.name)}\n`).join(""),
+                files
+                  .filter((f) => !f.stored && !f.sealed)
+                  .map((f) => `${f.output}=${path.join(MADE, f.name)}\n`)
+                  .concat(files.some((f) => f.sealed) ? [`sealed=${SEALED_DIR}\n`] : [])
+                  .join(""),
               );
             for (const f of files) log(`${f.name}  ${(f.size / 1048576).toFixed(1)} MB  sha256 ${f.sha256}`);
           }
@@ -1238,8 +1484,8 @@ jobs:
               process.exit(1);
             }
           }
-          APKFORGE_BUILDER
-          cat > "$RUNNER_TEMP/shell-main.cjs" <<'APKFORGE_SHELL'
+          APKFORGE_FILE
+          cat > "$RUNNER_TEMP/shell-main.cjs" <<'APKFORGE_FILE'
           // The window APKForge puts around a web app. The files are served from
           // http://localhost, not file://, because sign-in pages, embedded video players
           // and saved data need a real web address that stays the same.
@@ -1248,6 +1494,7 @@ jobs:
           const fs = require("node:fs");
           const path = require("node:path");
           const config = require("./app.config.json");
+          if (config.updates) require("./updates.cjs")(config.updates);
 
           const ROOT = path.join(__dirname, "app");
           const TYPES = {
@@ -1403,7 +1650,696 @@ jobs:
             });
             app.on("window-all-closed", () => app.quit());
           }
-          APKFORGE_SHELL
+          APKFORGE_FILE
+          cat > "$RUNNER_TEMP/updates.cjs" <<'APKFORGE_FILE'
+          // One-tap updates, added by APKForge while it built this program.
+          //
+          // It asks APKForge for a newer build, downloads it, checks it, and asks before it
+          // replaces anything. It must never disturb the program it was added to.
+          const { app, BrowserWindow, dialog, shell } = require("electron");
+          const { spawn } = require("node:child_process");
+          const { createHash } = require("node:crypto");
+          const fs = require("node:fs");
+          const https = require("node:https");
+          const path = require("node:path");
+
+          const EVERY = 4 * 60 * 60 * 1000;
+          const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+          const visible = () => BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w.isVisible());
+
+          /**
+           * Puts the new portable .exe in place and opens it. The running .exe only unpacks
+           * the program, waits for it and holds its own file open until then, so this has
+           * to happen from outside, after both have closed. Without luck for a minute, for
+           * example because the program is open twice, the old one is opened again.
+           */
+          const REPLACE = String.raw`@echo off
+          for /l %%i in (1,1,60) do (
+            ping -n 2 127.0.0.1 >nul
+            del /f /q "%APKFORGE_EXE%.old" >nul 2>&1
+            move /y "%APKFORGE_EXE%" "%APKFORGE_EXE%.old" >nul 2>&1 && goto swap
+          )
+          goto open
+          :swap
+          move /y "%APKFORGE_EXE%.new" "%APKFORGE_EXE%" >nul 2>&1 || move /y "%APKFORGE_EXE%.old" "%APKFORGE_EXE%" >nul 2>&1
+          :open
+          start "" /d "%APKFORGE_DIR%" "%APKFORGE_EXE%"
+          `;
+
+          function open(url, hops = 5) {
+            return new Promise((resolve, reject) => {
+              if (!url.startsWith("https://")) return reject(new Error("Not a secure address"));
+              https
+                .get(url, { timeout: 30_000 }, (res) => {
+                  const to = res.headers.location;
+                  if (res.statusCode >= 300 && res.statusCode < 400 && to && hops) {
+                    res.resume();
+                    return resolve(open(new URL(to, url).href, hops - 1));
+                  }
+                  if (res.statusCode === 200) return resolve(res);
+                  res.resume();
+                  reject(new Error(`Answered ${res.statusCode}`));
+                })
+                .on("timeout", function () {
+                  this.destroy(new Error("No answer"));
+                })
+                .on("error", reject);
+            });
+          }
+
+          async function readJson(url) {
+            let text = "";
+            for await (const part of await open(url)) text += part;
+            return JSON.parse(text);
+          }
+
+          async function hashOf(file) {
+            const h = createHash("sha256");
+            for await (const part of fs.createReadStream(file)) h.update(part);
+            return h.digest("hex");
+          }
+
+          async function download(url, file, sha256) {
+            if (fs.existsSync(file) && (await hashOf(file)) === sha256) return;
+            fs.rmSync(path.dirname(file), { recursive: true, force: true });
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            await require("node:stream/promises").pipeline(
+              await open(url),
+              fs.createWriteStream(`${file}.part`),
+            );
+            if ((await hashOf(`${file}.part`)) !== sha256) throw new Error("The download is damaged");
+            fs.renameSync(`${file}.part`, file);
+          }
+
+          /** The program's window, once it has been there for a moment (not a splash screen). */
+          async function window() {
+            for (let i = 0; i < 200; i++) {
+              const w = visible();
+              if (w) {
+                await pause(2000);
+                if (visible() === w) return w;
+              }
+              await pause(1000);
+            }
+            return null;
+          }
+
+          function start({ address, name }) {
+            if (process.platform !== "win32" || process.env.APKFORGE_BUILDING || !address) return;
+            const portable = process.env.PORTABLE_EXECUTABLE_FILE;
+            const installed = fs
+              .readdirSync(path.dirname(process.execPath))
+              .some((n) => /^Uninstall .*\.exe$/i.test(n));
+            const kind = portable ? "portable" : installed ? "installer" : null;
+            if (!kind) return;
+            const folder = path.join(app.getPath("userData"), "apkforge-updates");
+            const later = path.join(app.getPath("userData"), "apkforge-later.json");
+            let armed = false;
+
+            async function check() {
+              const r = await readJson(`${address}&file=${kind}`);
+              if (!r.update || !r.sha256 || !/^[\w-]+$/.test(r.id)) return;
+              try {
+                const l = JSON.parse(fs.readFileSync(later, "utf8"));
+                if (l.id === r.id && Date.now() - l.at < EVERY) return;
+              } catch {
+                // Never put off yet.
+              }
+              // Downloaded before the question, so that Update takes a moment only.
+              const file = path.join(folder, `${r.id}.exe`);
+              await download(r.url, file, r.sha256);
+              const win = await window();
+              if (!win) return;
+              const { response } = await dialog.showMessageBox(win, {
+                type: "info",
+                title: name,
+                message: `${name}${r.version ? ` ${r.version}` : ": a new version"} is ready`,
+                detail: `${r.changes ? `What's new:\n${r.changes}\n\n` : ""}The program closes and opens again with the new version.`,
+                buttons: ["Update", "Later"],
+                defaultId: 0,
+                cancelId: 1,
+                noLink: true,
+              });
+              if (response !== 0) {
+                fs.writeFileSync(later, JSON.stringify({ id: r.id, at: Date.now() }));
+                return;
+              }
+              if (portable) {
+                try {
+                  fs.copyFileSync(file, `${portable}.new`);
+                } catch (e) {
+                  await dialog.showMessageBox(win, {
+                    type: "warning",
+                    message: "This folder can't be changed, so the program can't replace itself",
+                    detail: `${portable}\n\n${e.message}\n\nThe new version opens in its own folder; use that file from now on.`,
+                  });
+                  shell.showItemInFolder(file);
+                  return;
+                }
+              }
+              armed = true;
+              app.once("quit", () => {
+                try {
+                  const how = { detached: true, stdio: "ignore", env: { ...process.env } };
+                  // Set by the portable .exe for this one start; the new one sets its own.
+                  for (const k of Object.keys(how.env))
+                    if (k.startsWith("PORTABLE_EXECUTABLE")) delete how.env[k];
+                  if (!portable) return void spawn(file, ["/S", "--updated", "--force-run"], how).unref();
+                  fs.writeFileSync(path.join(folder, "replace.cmd"), REPLACE.replaceAll("\n", "\r\n"));
+                  how.env.APKFORGE_EXE = portable;
+                  how.env.APKFORGE_DIR = path.dirname(portable);
+                  // From its own folder, so that no path needs quoting here. "start" gives it
+                  // a window of its own, which it needs, out of the way in the taskbar.
+                  how.cwd = folder;
+                  how.windowsHide = true;
+                  const cmd = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe");
+                  spawn(cmd, ["/d", "/c", "start", "/min", "cmd", "/d", "/c", "replace.cmd"], how).unref();
+                } catch {
+                  // Offered again the next time.
+                }
+              });
+              app.quit();
+              // A window that stays asks something, such as "Save your changes?". The
+              // update then follows whenever the program is closed.
+              for (let gone = 0; gone < 20; gone = visible() ? 0 : gone + 1) await pause(500);
+              app.exit(0);
+            }
+
+            const look = () => {
+              if (armed) return;
+              if (portable) fs.rm(`${portable}.old`, { force: true }, () => {});
+              // No connection, or the site is down: the next check tries again.
+              check().catch(() => {});
+            };
+            app.whenReady().then(() => {
+              setTimeout(look, 2500);
+              setInterval(look, EVERY).unref();
+            });
+          }
+
+          module.exports = (config) => {
+            try {
+              start(config);
+            } catch {
+              // The program works the same without updates.
+            }
+          };
+          APKFORGE_FILE
+          cat > "$RUNNER_TEMP/updates.py" <<'APKFORGE_FILE'
+          # One-tap updates, added by APKForge while it built this program.
+          #
+          # It runs before the program's own code, so that needs no change. It asks APKForge
+          # for a newer build, downloads it, checks it, and asks before it replaces anything.
+          # It must never disturb the program it was added to.
+
+
+          def _apkforge_updates():
+              import atexit
+              import ctypes
+              import hashlib
+              import json
+              import os
+              import shutil
+              import subprocess
+              import sys
+              import threading
+              import time
+              import urllib.request
+
+              ADDRESS = __ADDRESS__
+              NAME = __NAME__
+              ID = __ID__
+              ONE_FILE = getattr(sys, "_MEIPASS", "") != os.path.dirname(sys.executable)
+              EVERY = 4 * 60 * 60
+
+              kernel = ctypes.windll.kernel32
+              user = ctypes.windll.user32
+              kernel.OpenProcess.restype = ctypes.c_void_p
+              user.MessageBoxW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+              user.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+
+              # The new version starts while the old one is still closing.
+              old = os.environ.pop("APKFORGE_OLD", "")
+              if old.isdigit():
+                  handle = kernel.OpenProcess(0x100000, False, int(old))
+                  if handle:
+                      kernel.WaitForSingleObject(ctypes.c_void_p(handle), 60000)
+                      kernel.CloseHandle(ctypes.c_void_p(handle))
+              if os.environ.get("APKFORGE_BUILDING"):
+                  return
+
+              me = sys.executable
+              if os.path.exists(os.path.join(os.path.dirname(me), "unins000.exe")):
+                  kind = "installer"
+              elif ONE_FILE:
+                  kind = "portable"
+              else:
+                  return
+              folder = os.path.join(os.environ["LOCALAPPDATA"], "APKForge", ID)
+
+              def current():
+                  """The program's visible main window, or None."""
+                  found = []
+                  shape = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+                  def look(window, _):
+                      w = ctypes.c_void_p(window)
+                      pid = ctypes.c_ulong()
+                      user.GetWindowThreadProcessId(w, ctypes.byref(pid))
+                      if pid.value == os.getpid() and user.IsWindowVisible(w) and user.GetWindowTextLengthW(w):
+                          if not user.GetWindow(w, 4):  # belongs to no other window
+                              found.append(window)
+                      return True
+
+                  user.EnumWindows(shape(look), None)
+                  return found[0] if found else None
+
+              def window():
+                  """The same, once it has been there for a moment (not a splash screen)."""
+                  for _ in range(600):
+                      w = current()
+                      if w:
+                          time.sleep(2)
+                          if current() == w:
+                              return w
+                      time.sleep(1)
+                  return None
+
+              def remove(file):
+                  try:
+                      os.remove(file)
+                  except OSError:
+                      pass
+
+              def hash_of(file):
+                  h = hashlib.sha256()
+                  with open(file, "rb") as f:
+                      for part in iter(lambda: f.read(1 << 20), b""):
+                          h.update(part)
+                  return h.hexdigest()
+
+              def get(url, file=None):
+                  if not url.startswith("https://"):
+                      raise ValueError("Not a secure address")
+                  with urllib.request.urlopen(url, timeout=30) as r:
+                      if not file:
+                          return json.loads(r.read().decode("utf-8"))
+                      with open(file, "wb") as f:
+                          shutil.copyfileobj(r, f, 1 << 20)
+
+              applied = threading.Lock()
+
+              def apply(file):
+                  if not applied.acquire(False):
+                      return
+                  try:
+                      env = dict(os.environ)
+                      if kind == "installer":
+                          args = [file, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/apkforge=update"]
+                      else:
+                          # Windows lets a running program be renamed, not overwritten.
+                          remove(me + ".old")
+                          os.rename(me, me + ".old")
+                          try:
+                              os.rename(me + ".new", me)
+                          except OSError:
+                              os.rename(me + ".old", me)
+                              return
+                          args = [me]
+                          env["APKFORGE_OLD"] = str(os.getpid())
+                      # A PyInstaller program must start as a new one, not as a part of this one.
+                      env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+                      for k in [k for k in env if k.startswith("_PYI_") or k == "_MEIPASS2"]:
+                          del env[k]
+                      subprocess.Popen(args, env=env, close_fds=True, cwd=os.path.dirname(me))
+                  except Exception:
+                      pass  # offered again the next time
+
+              def check():
+                  r = get(ADDRESS + "&file=" + kind)
+                  if not r.get("update") or not r.get("sha256") or not r["id"].replace("-", "").isalnum():
+                      return False
+                  os.makedirs(folder, exist_ok=True)
+                  later = os.path.join(folder, "later.txt")
+                  if os.path.exists(later) and time.time() - os.path.getmtime(later) < EVERY:
+                      with open(later) as f:
+                          if f.read() == r["id"]:
+                              return False
+                  # Downloaded before the question, so that Yes takes a moment only.
+                  file = os.path.join(folder, r["id"] + ".exe")
+                  if not os.path.exists(file) or hash_of(file) != r["sha256"]:
+                      for n in os.listdir(folder):
+                          if n.endswith(".exe"):
+                              remove(os.path.join(folder, n))
+                      get(r["url"], file + ".part")
+                      if hash_of(file + ".part") != r["sha256"]:
+                          remove(file + ".part")
+                          return False
+                      os.replace(file + ".part", file)
+
+                  w = window()
+                  if not w:
+                      return False
+                  text = NAME + (" " + r["version"] if r.get("version") else ": a new version") + " is ready.\n\n"
+                  if r.get("changes"):
+                      text += "What's new:\n" + r["changes"] + "\n\n"
+                  text += "The program closes and opens again with the new version. Update now?"
+                  if user.MessageBoxW(w, text, NAME, 0x4 | 0x40 | 0x10000) != 6:
+                      with open(later, "w") as f:
+                          f.write(r["id"])
+                      return False
+                  if kind == "portable":
+                      try:
+                          shutil.copyfile(file, me + ".new")
+                      except OSError as e:
+                          user.MessageBoxW(
+                              current(),
+                              "This folder can't be changed, so the program can't replace itself:\n%s\n\n%s\n\n"
+                              "The new version opens in its own folder; use that file from now on." % (me, e),
+                              NAME,
+                              0x30,
+                          )
+                          subprocess.Popen('explorer.exe /select,"%s"' % file)
+                          return False
+                  atexit.register(apply, file)
+                  w = current()
+                  if w:
+                      user.PostMessageW(w, 0x10, None, None)
+                  # A window that stays asks something, such as "Save your changes?". The update
+                  # then follows whenever the program is closed.
+                  gone = 0
+                  while gone < 20:
+                      time.sleep(0.5)
+                      gone = 0 if current() else gone + 1
+                  apply(file)
+                  os._exit(0)
+
+              def run():
+                  wait = 2.5
+                  while True:
+                      time.sleep(wait)
+                      wait = EVERY
+                      remove(me + ".old")
+                      try:
+                          check()
+                      except Exception:
+                          pass  # no connection, or the site is down: the next check tries again
+
+              threading.Thread(target=run, name="APKForge updates", daemon=True).start()
+
+
+          try:
+              _apkforge_updates()
+          except Exception:
+              pass  # the program works the same without updates
+          APKFORGE_FILE
+          cat > "$RUNNER_TEMP/Updates.cs" <<'APKFORGE_FILE'
+          // <auto-generated>
+          // One-tap updates, added by APKForge while it built this program.
+          //
+          // It starts together with the program, so the program's own code needs no change.
+          // It asks APKForge for a newer build, downloads it, checks it, and asks before it
+          // replaces anything. Uses only what every .NET has, and must never disturb the
+          // program it was added to.
+          // </auto-generated>
+          #pragma warning disable
+          #nullable disable
+          #if !NET5_0_OR_GREATER
+          namespace System.Runtime.CompilerServices
+          {
+              [AttributeUsage(AttributeTargets.Method, Inherited = false)]
+              internal sealed class ModuleInitializerAttribute : Attribute { }
+          }
+          #endif
+
+          namespace ApkforgeUpdates
+          {
+              using System;
+              using System.Collections.Generic;
+              using System.Diagnostics;
+              using System.IO;
+              using System.Net;
+              using System.Runtime.CompilerServices;
+              using System.Runtime.InteropServices;
+              using System.Security.Cryptography;
+              using System.Threading;
+
+              internal static class Updater
+              {
+                  private const string Address = __ADDRESS__;
+                  private const string Name = __NAME__;
+                  private const string Id = __ID__;
+                  private const bool OneFile = __ONE_FILE__;
+                  private const string OldProcess = "APKFORGE_OLD";
+                  private static readonly TimeSpan Every = TimeSpan.FromHours(4);
+
+                  private static string me;
+                  private static string kind;
+                  private static string ready;
+                  private static bool armed;
+
+                  [ModuleInitializer]
+                  internal static void Start()
+                  {
+                      try
+                      {
+                          if (Environment.GetEnvironmentVariable("APKFORGE_BUILDING") != null) return;
+                          WaitForOld();
+                          Process self = Process.GetCurrentProcess();
+                          if (self.SessionId == 0) return; // a service has no one to ask
+                          me = self.MainModule.FileName;
+                          kind = File.Exists(Path.Combine(Path.GetDirectoryName(me), "unins000.exe")) ? "installer"
+                              : OneFile ? "portable" : null;
+                          if (kind == null) return;
+                          Thread t = new Thread(Run);
+                          t.IsBackground = true;
+                          t.Name = "APKForge updates";
+                          t.Start();
+                      }
+                      catch
+                      {
+                          // The program works the same without updates.
+                      }
+                  }
+
+                  /// <summary>The new version starts while the old one is still closing.</summary>
+                  private static void WaitForOld()
+                  {
+                      string old = Environment.GetEnvironmentVariable(OldProcess);
+                      if (string.IsNullOrEmpty(old)) return;
+                      Environment.SetEnvironmentVariable(OldProcess, null);
+                      try
+                      {
+                          Process.GetProcessById(int.Parse(old)).WaitForExit(60000);
+                      }
+                      catch
+                      {
+                          // It has closed already.
+                      }
+                  }
+
+                  private static void Run()
+                  {
+                      int wait = 2500;
+                      while (!armed)
+                      {
+                          Thread.Sleep(wait);
+                          wait = (int)Every.TotalMilliseconds;
+                          try
+                          {
+                              Remove(me + ".old");
+                              Check();
+                          }
+                          catch
+                          {
+                              // No connection, or the site is down: the next check tries again.
+                          }
+                      }
+                  }
+
+                  private static string Folder()
+                  {
+                      string dir = Path.Combine(
+                          Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                          "APKForge", Id);
+                      Directory.CreateDirectory(dir);
+                      return dir;
+                  }
+
+                  private static void Check()
+                  {
+                      int tls = (int)ServicePointManager.SecurityProtocol;
+                      if (tls != 0) ServicePointManager.SecurityProtocol = (SecurityProtocolType)(tls | 3072);
+
+                      Dictionary<string, string> r = new Dictionary<string, string>();
+                      using (WebClient web = new WebClient())
+                      {
+                          foreach (string line in web.DownloadString(Address + "&file=" + kind + "&as=text").Split('\n'))
+                          {
+                              int cut = line.IndexOf('=');
+                              if (cut > 0) r[line.Substring(0, cut)] = Uri.UnescapeDataString(line.Substring(cut + 1).Trim());
+                          }
+                      }
+                      string id, url, sha;
+                      if (!r.TryGetValue("id", out id) || !r.TryGetValue("url", out url) || !r.TryGetValue("sha256", out sha)) return;
+                      if (!url.StartsWith("https://") || id.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return;
+
+                      string dir = Folder();
+                      string later = Path.Combine(dir, "later.txt");
+                      if (File.Exists(later) && File.ReadAllText(later) == id
+                          && DateTime.UtcNow - File.GetLastWriteTimeUtc(later) < Every) return;
+
+                      // Downloaded before the question, so that Yes takes a moment only.
+                      string file = Path.Combine(dir, id + ".exe");
+                      if (!File.Exists(file) || Hash(file) != sha)
+                      {
+                          foreach (string old in Directory.GetFiles(dir, "*.exe")) Remove(old);
+                          using (WebClient web = new WebClient()) web.DownloadFile(url, file + ".part");
+                          if (Hash(file + ".part") != sha)
+                          {
+                              Remove(file + ".part");
+                              return;
+                          }
+                          File.Move(file + ".part", file);
+                      }
+
+                      IntPtr window = Window(TimeSpan.FromMinutes(10));
+                      if (window == IntPtr.Zero) return; // nothing on the screen to ask in
+                      string version, changes;
+                      r.TryGetValue("version", out version);
+                      r.TryGetValue("changes", out changes);
+                      string text = Name + (string.IsNullOrEmpty(version) ? ": a new version" : " " + version) + " is ready.\n\n"
+                          + (string.IsNullOrEmpty(changes) ? "" : "What's new:\n" + changes + "\n\n")
+                          + "The program closes and opens again with the new version. Update now?";
+                      // Yes and No, an information sign, in front.
+                      if (MessageBoxW(window, text, Name, 0x4 | 0x40 | 0x10000) != 6)
+                      {
+                          File.WriteAllText(later, id);
+                          File.SetLastWriteTimeUtc(later, DateTime.UtcNow);
+                          return;
+                      }
+                      Update(file);
+                  }
+
+                  private static void Update(string file)
+                  {
+                      if (kind == "portable")
+                      {
+                          // The slow part now; changing the names is left for the very end.
+                          try
+                          {
+                              File.Copy(file, me + ".new", true);
+                          }
+                          catch (Exception e)
+                          {
+                              MessageBoxW(Window(TimeSpan.Zero), "This folder can't be changed, so the program can't replace itself:\n"
+                                  + me + "\n\n" + e.Message + "\n\nThe new version opens in its own folder; use that file from now on.", Name, 0x30);
+                              Process.Start("explorer.exe", "/select,\"" + file + "\"");
+                              return;
+                          }
+                      }
+                      ready = file;
+                      armed = true;
+                      AppDomain.CurrentDomain.ProcessExit += Apply;
+
+                      IntPtr window = Window(TimeSpan.Zero);
+                      if (window != IntPtr.Zero) PostMessageW(window, 0x10 /* close */, IntPtr.Zero, IntPtr.Zero);
+                      // A window that stays asks something, such as "Save your changes?". It is
+                      // left alone: the update then follows whenever the program is closed.
+                      // Without any window, the program only hides, for example beside the clock.
+                      for (int gone = 0; gone < 20; )
+                      {
+                          Thread.Sleep(500);
+                          gone = Window(TimeSpan.Zero) == IntPtr.Zero ? gone + 1 : 0;
+                      }
+                      Environment.Exit(0);
+                  }
+
+                  private static void Apply(object sender, EventArgs e)
+                  {
+                      try
+                      {
+                          ProcessStartInfo next;
+                          if (kind == "installer")
+                          {
+                              next = new ProcessStartInfo(ready, "/SILENT /SUPPRESSMSGBOXES /NORESTART /apkforge=update");
+                          }
+                          else
+                          {
+                              // Windows lets a running program be renamed, not overwritten.
+                              Remove(me + ".old");
+                              File.Move(me, me + ".old");
+                              try
+                              {
+                                  File.Move(me + ".new", me);
+                              }
+                              catch
+                              {
+                                  File.Move(me + ".old", me);
+                                  return;
+                              }
+                              next = new ProcessStartInfo(me);
+                              next.EnvironmentVariables[OldProcess] = Process.GetCurrentProcess().Id.ToString();
+                          }
+                          next.UseShellExecute = false;
+                          Process.Start(next);
+                      }
+                      catch
+                      {
+                          // Offered again the next time.
+                      }
+                  }
+
+                  private static string Hash(string file)
+                  {
+                      using (SHA256 sha = SHA256.Create())
+                      using (FileStream f = File.OpenRead(file))
+                          return BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "").ToLowerInvariant();
+                  }
+
+                  private static void Remove(string file)
+                  {
+                      try
+                      {
+                          if (File.Exists(file)) File.Delete(file);
+                      }
+                      catch
+                      {
+                          // Still in use; the next start removes it.
+                      }
+                  }
+
+                  /// <summary>The program's window, once it has been there for a moment (not a splash screen).</summary>
+                  private static IntPtr Window(TimeSpan patience)
+                  {
+                      DateTime end = DateTime.UtcNow + patience;
+                      while (true)
+                      {
+                          IntPtr found = Current();
+                          if (patience == TimeSpan.Zero) return found;
+                          if (found != IntPtr.Zero)
+                          {
+                              Thread.Sleep(2000);
+                              if (Current() == found) return found;
+                          }
+                          if (DateTime.UtcNow > end) return IntPtr.Zero;
+                          Thread.Sleep(1000);
+                      }
+                  }
+
+                  private static IntPtr Current()
+                  {
+                      using (Process p = Process.GetCurrentProcess()) return p.MainWindowHandle;
+                  }
+
+                  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+                  private static extern int MessageBoxW(IntPtr owner, string text, string title, uint type);
+
+                  [DllImport("user32.dll")]
+                  private static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
+              }
+          }
+          APKFORGE_FILE
       - name: Get the project
         id: project
         shell: bash
@@ -1471,6 +2407,15 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 30
+      - name: Hand the encrypted files to APKForge
+        if: steps.check.outputs.sealed != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: sealed-${{ inputs.build_id }}
+          path: ${{ steps.check.outputs.sealed }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - name: Keep the report
         uses: actions/upload-artifact@v7
         with:
