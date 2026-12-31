@@ -27,7 +27,7 @@ jobs:
       - name: Hide private links from this log
         shell: bash
         run: |
-          for k in source_url apk_url logo_url screenshot_urls run_token diagnostic_token commands_b64; do
+          for k in source_url apk_url logo_url screenshot_urls run_token diagnostic_token update_url upload_urls commands_b64; do
             jq -r --arg k "$k" '.inputs[$k] // empty | (fromjson? // .) | if type == "object" then .[] else . end | tostring | select(. != "") | "::add-mask::" + .' "$GITHUB_EVENT_PATH"
           done
           echo "APK_URL=$(jq -r '.inputs.apk_url // empty' "$GITHUB_EVENT_PATH")" >> "$GITHUB_ENV"
